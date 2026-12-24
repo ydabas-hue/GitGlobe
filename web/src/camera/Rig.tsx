@@ -4,7 +4,21 @@ import { CameraControls } from '@react-three/drei';
 import CameraControlsImpl from 'camera-controls';
 import * as THREE from 'three';
 
+import { drift, isOpening, live, startOpening, stopOpening } from '../globe/motion';
 import { useGlobeStore } from '../store/useGlobeStore';
+import { fly } from './fly';
+import {
+  DRAG_SPEED,
+  FARTHEST,
+  NEAREST,
+  PINCH_SPEED,
+  aimZoom,
+  holdTurn,
+  stepZoom,
+  wheelPixels,
+  zoomDone,
+  zoomScale,
+} from './zoom';
 
 /**
  * The one place that touches the camera, per web3d-scene-architect's Rule 5.
@@ -16,8 +30,15 @@ import { useGlobeStore } from '../store/useGlobeStore';
 // source of the sawtooth GC stutter web3d-performance-budget warns about.
 const _centroid = new THREE.Vector3();
 const _eye = new THREE.Vector3();
-const _target = new THREE.Vector3();
 const _p = new THREE.Vector3();
+
+/** Wheel events further apart than this, in milliseconds, are separate turns of it. */
+const WHEEL_GAP = 120;
+const _ray = new THREE.Vector3();
+const _end = new THREE.Spherical();
+
+/** Zoomed in further than this, on the scale of `live.uNear`, the globe holds still. */
+const STILL_ABOVE = 0.15;
 
 /** Rotate speed at the default framing; scaled down as the camera closes in. */
 const BASE_ROTATE_SPEED = 0.55;
@@ -39,6 +60,10 @@ const BASE_ROTATE_SPEED = 0.55;
  * re-apply `azimuthRotateSpeed`; the coast is already distance-scaled because
  * the velocity is sampled from the angles the globe visibly reached.
  */
+/** How fast the globe turns by itself on the map, in radians a second. */
+const MAP_DRIFT = 0.014;
+/** The same on the first screen, where the globe is there to be looked at. */
+const INTRO_DRIFT = 0.035;
 /** Velocity decays to ~5% over 3 time constants, so a flick coasts ~1.4s. */
 const SPIN_DECAY_TAU = 0.47;
 /** Below this the motion is invisible; stopping avoids an endless tail. */
@@ -56,6 +81,10 @@ export interface FlyToOptions {
 class GlobeCamera {
   controls: CameraControlsImpl | null = null;
   radius = 1;
+  /** The canvas, in CSS pixels. */
+  screen = { width: 1, height: 1 };
+  /** When the last flight set off. Wheel events from before it must not bend it. */
+  flownAt = -Infinity;
 
   get ready() {
     return this.controls !== null;
@@ -103,20 +132,13 @@ class GlobeCamera {
 
     const altitude = this.fit(this.radius * (1.18 + spread * 1.7 + (opts.padding ?? 0)));
     _eye.copy(_centroid).multiplyScalar(altitude);
-    _target.set(0, 0, 0);
 
     const store = useGlobeStore.getState();
+    stopOpening();
+    this.flownAt = performance.now();
     store.setCameraBusy(true);
     try {
-      await this.controls.setLookAt(
-        _eye.x,
-        _eye.y,
-        _eye.z,
-        _target.x,
-        _target.y,
-        _target.z,
-        !opts.instant && !store.reducedMotion,
-      );
+      await fly(this.controls, _eye, !opts.instant && !store.reducedMotion);
     } finally {
       useGlobeStore.getState().setCameraBusy(false);
     }
@@ -129,20 +151,45 @@ class GlobeCamera {
     await this.flyToDirections([_p.clone()], opts);
   }
 
+  /** Far enough that the whole globe shows, with some space around it. */
+  private get home() {
+    return this.fit(this.radius * 3.15);
+  }
+
+  /**
+   * From the first screen to the map. The visitor sees the same globe, from the same
+   * side, move back into its place.
+   */
+  open(instant = false) {
+    const c = this.controls;
+    if (!c) return;
+    const camera = c.camera as THREE.PerspectiveCamera;
+    const from = c.distance;
+    const to = Math.hypot(0.28, 1) * this.home;
+    this.flownAt = performance.now();
+    if (instant) {
+      void c.dollyTo(to, false);
+      return;
+    }
+    const { width, height } = this.screen;
+    startOpening(to, camera, { width, height }, (eased) => void c.dollyTo(from + (to - from) * eased, false));
+  }
+
   async reset(instant = false) {
     if (!this.controls) return;
-    const d = this.fit(this.radius * 2.6);
+    stopOpening();
+    const d = this.home;
+    this.flownAt = performance.now();
     useGlobeStore.getState().setCameraBusy(true);
     try {
-      await this.controls.setLookAt(0, d * 0.28, d, 0, 0, 0, !instant);
+      await fly(this.controls, _eye.set(0, d * 0.28, d), !instant);
     } finally {
       useGlobeStore.getState().setCameraBusy(false);
     }
   }
 
   /**
-   * The pre-entry framing: far out, slightly above, so `reset()` has somewhere
-   * to travel from when the user presses Start. Instant — this is where the
+   * The pre-entry framing: far out, slightly above. Instant — this is where the
    * globe already is, not a move the user should see.
    */
   async establish() {
@@ -160,6 +207,7 @@ class GlobeCamera {
    * put the camera inside the cloud and filled the screen with points.
    */
   setOrbitAngle(azimuth: number, polar: number, distance: number) {
+    stopOpening();
     this.controls?.rotateTo(azimuth, polar, false);
     this.controls?.dollyTo(this.fit(distance), false);
   }
@@ -173,29 +221,23 @@ class GlobeCamera {
    * benchmark keeps the rule that this class is the only thing that touches the
    * camera.
    */
-  private saved: { eye: THREE.Vector3; target: THREE.Vector3 } | null = null;
+  private saved: THREE.Vector3 | null = null;
 
   saveState() {
     if (!this.controls) return;
-    const eye = new THREE.Vector3();
-    const target = new THREE.Vector3();
-    this.controls.getPosition(eye);
-    this.controls.getTarget(target);
-    this.saved = { eye, target };
+    this.saved = this.controls.getPosition(new THREE.Vector3());
   }
 
   async restoreState(smooth = true) {
     if (!this.controls || !this.saved) return;
-    const { eye, target } = this.saved;
+    const eye = this.saved;
     this.saved = null;
+    stopOpening();
     const store = useGlobeStore.getState();
+    this.flownAt = performance.now();
     store.setCameraBusy(true);
     try {
-      await this.controls.setLookAt(
-        eye.x, eye.y, eye.z,
-        target.x, target.y, target.z,
-        smooth && !store.reducedMotion,
-      );
+      await fly(this.controls, eye, smooth && !store.reducedMotion);
     } finally {
       useGlobeStore.getState().setCameraBusy(false);
     }
@@ -207,6 +249,8 @@ export const globeCamera = new GlobeCamera();
 export function Rig({ radius }: { radius: number }) {
   const ref = useRef<CameraControlsImpl>(null);
   const invalidate = useThree((s) => s.invalidate);
+  const gl = useThree((s) => s.gl);
+  const camera = useThree((s) => s.camera);
 
   // Throw state. Refs, not store state: this updates every frame and no React
   // subtree needs to re-render because the globe is coasting.
@@ -218,28 +262,66 @@ export function Rig({ radius }: { radius: number }) {
     vPolar: 0,
   });
 
+  const size = useThree((s) => s.size);
   useEffect(() => {
     globeCamera.radius = radius;
-  }, [radius]);
+    globeCamera.screen = size;
+  }, [radius, size]);
+
+  // The wheel is handled here and not by the library, which eases the distance and
+  // not the height, and reads a trackpad pinch as a change of lens.
+  const baseDolly = useRef(DRAG_SPEED);
+  const wheel = useRef({
+    /** Where the zoom is heading, as `aimZoom` gives it, or null at rest. */
+    goal: null as number | null,
+    /** The distance last asked for. Anything else means something else moved the camera. */
+    set: 0,
+    /** The cursor, from -1 to 1. */
+    x: 0,
+    y: 0,
+    /** When this turn of the wheel began, and when its last event came. */
+    began: 0,
+    last: -Infinity,
+  });
+  useEffect(() => {
+    const el = gl.domElement;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const c = ref.current;
+      if (!c || e.deltaY === 0) return;
+      const w = wheel.current;
+      if (e.timeStamp - w.last > WHEEL_GAP) w.began = e.timeStamp;
+      w.last = e.timeStamp;
+      // A trackpad coasts on after the fingers lift. Those events must not bend a
+      // flight that set off since, or undo it. A new turn of the wheel may.
+      if (w.began < globeCamera.flownAt) return;
+      const box = el.getBoundingClientRect();
+      w.x = ((e.clientX - box.left) / box.width) * 2 - 1;
+      w.y = 1 - ((e.clientY - box.top) / box.height) * 2;
+      if (w.goal === null) w.set = c.getSpherical(_end, true).radius;
+      w.goal = aimZoom(w.goal, c.distance / radius, wheelPixels(e));
+      spin.current.vAzimuth = spin.current.vPolar = 0;
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [gl, radius]);
 
   useEffect(() => {
     if (!ref.current) return;
     const c = ref.current;
     globeCamera.controls = c;
 
-    c.minDistance = radius * 1.005; // allow zooming right down to the node clusters
-    c.maxDistance = radius * 14; // allow zooming way out into deep space
-    // A wheel notch delivers far more dolly per event than a pinch does, so one
-    // speed cannot serve both: 0.9 that feels right on a trackpad makes pinch
-    // feel like it barely responds. Coarse pointers only, so the desktop feel
-    // is unchanged.
+    c.minDistance = radius * NEAREST;
+    c.maxDistance = radius * FARTHEST;
+    // A drag with the middle button delivers far more dolly per event than two
+    // fingers do, so one speed cannot serve both.
     const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
     // 2.4 was an overcorrection. Pinch genuinely does deliver less dolly per
-    // event than a wheel notch, so touch still needs more than the trackpad
+    // event than a mouse does, so touch still needs more than the mouse
     // value — but at 2.4 a normal pinch crossed most of the zoom range at once,
     // which reads as the zoom animation being too fast rather than as the
     // gesture being responsive.
-    c.dollySpeed = coarse ? 1.5 : 0.9;
+    baseDolly.current = coarse ? PINCH_SPEED : DRAG_SPEED;
     c.truckSpeed = 0;
     // Governs programmatic transitions (fly-to on select, reset, domain focus)
     // and the settle after a gesture. 0.32 arrives almost immediately, so a
@@ -254,7 +336,7 @@ export function Rig({ radius }: { radius: number }) {
     c.mouseButtons.left = CameraControlsImpl.ACTION.ROTATE;
     c.mouseButtons.right = CameraControlsImpl.ACTION.NONE;
     c.mouseButtons.middle = CameraControlsImpl.ACTION.DOLLY;
-    c.mouseButtons.wheel = CameraControlsImpl.ACTION.DOLLY;
+    c.mouseButtons.wheel = CameraControlsImpl.ACTION.NONE; // see `wheel` above
     c.touches.one = CameraControlsImpl.ACTION.TOUCH_ROTATE;
     c.touches.two = CameraControlsImpl.ACTION.TOUCH_DOLLY;
     c.touches.three = CameraControlsImpl.ACTION.NONE;
@@ -347,8 +429,42 @@ export function Rig({ radius }: { radius: number }) {
     const scale = THREE.MathUtils.clamp(ratio, 0.02, 1);
     c.azimuthRotateSpeed = BASE_ROTATE_SPEED * scale;
     c.polarRotateSpeed = BASE_ROTATE_SPEED * scale;
+    // From the distance being travelled to, or a fast pinch runs on an old speed.
+    const end = c.getSpherical(_end, true).radius;
+    c.dollySpeed = baseDolly.current * zoomScale(end / radius);
 
-    const { autoRotate, cameraBusy, reducedMotion, hoveredId, selectedId } = useGlobeStore.getState();
+    const w = wheel.current;
+    if (isOpening()) {
+      w.goal = null; // the zoom starts when the globe is in its place
+      // A drag may start now. Its throw is measured from here, not from before the move.
+      spin.current.lastAzimuth = c.azimuthAngle;
+      spin.current.lastPolar = c.polarAngle;
+      const { autoRotate, reducedMotion, entered } = useGlobeStore.getState();
+      if (autoRotate && !reducedMotion && !spin.current.dragging) c.rotate(Math.min(delta, 0.1) * (entered ? MAP_DRIFT : INTRO_DRIFT) * drift.value, 0, false);
+      return;
+    }
+    if (w.goal !== null && Math.abs(end - w.set) > 1e-9) w.goal = null; // a flight or a pinch took over
+    if (w.goal !== null) {
+      const from = c.distance / radius;
+      const to = stepZoom(from, w.goal, Math.min(delta, 0.1));
+      // A hand is turning the globe, or just threw it.
+      const { dragging, vAzimuth, vPolar } = spin.current;
+      const thrown = dragging || Math.hypot(vAzimuth, vPolar) > SPIN_REST;
+      // Zooming in goes where the cursor is. Zooming out only backs away: the globe
+      // shrinks from under the cursor, and holding on to a spot would swing it round.
+      if (to < from && !thrown && !useGlobeStore.getState().cameraBusy) {
+        _ray.set(w.x, w.y, 0.5).applyMatrix4(camera.projectionMatrixInverse).normalize();
+        const turn = holdTurn(_ray, from, to, c.azimuthAngle, c.polarAngle);
+        if (turn) void c.rotateTo(c.azimuthAngle + turn.azimuth, c.polarAngle + turn.polar, false);
+      }
+      void c.dollyTo(to * radius, false);
+      w.set = c.getSpherical(_end, true).radius;
+      if (zoomDone(to, w.goal)) w.goal = null;
+      if (!thrown) return; // the wheel has the camera
+    }
+
+    const { autoRotate, cameraBusy, reducedMotion, hoveredId, selectedId, activeDomain, entered } =
+      useGlobeStore.getState();
     const st = spin.current;
 
     if (st.dragging) {
@@ -395,8 +511,12 @@ export function Rig({ radius }: { radius: number }) {
 
     if (!autoRotate || cameraBusy || reducedMotion || hoveredId >= 0 || selectedId >= 0) return;
 
-    // Decreased rotation speed as requested
-    c.rotate(delta * 0.0035, 0, false);
+    // A turn by nothing would still count as a change, and have the canvas drawn again.
+    if (drift.value === 0) return;
+    // Only while the whole globe is in view. Close up, or with one region chosen,
+    // turning would carry off what the visitor came to look at.
+    if (entered && (activeDomain >= 0 || live.uNear.value > STILL_ABOVE)) return;
+    c.rotate(Math.min(delta, 0.1) * (entered ? MAP_DRIFT : INTRO_DRIFT) * drift.value, 0, false);
   });
 
   return <CameraControls ref={ref} makeDefault />;

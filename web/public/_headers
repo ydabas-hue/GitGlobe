@@ -1,0 +1,26 @@
+# One rule for every page and file. A header set by two matching rules is sent
+# with both values joined, so nothing here may be repeated further down.
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'sha256-xfMPLBC/MlLVi6gX4W2c3qI2NcQ3gXV6LqIGkzaIALM=' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), geolocation=(), microphone=(), payment=(), usb=()
+
+# Vite puts a content hash in these names, so they never change.
+# Everything else keeps the host's default: revalidate on every visit.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# The page asks for a tile with the version of the tiles: `src/tile/files.ts`. Not for good:
+# the server does not look at the version, so in the middle of a deploy it can answer with a
+# tile of the one before.
+/tiles/*
+  Cache-Control: public, max-age=86400
+
+# Icons and the two portraits. A change of one may take a day to arrive.
+/icon*
+  Cache-Control: public, max-age=86400
+/maki-144.jpg
+  Cache-Control: public, max-age=86400
+/toji-144.jpg
+  Cache-Control: public, max-age=86400

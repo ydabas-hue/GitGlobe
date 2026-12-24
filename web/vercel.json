@@ -1,29 +1,13 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "rewrites": [
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "",
+  "redirects": [
     {
-      "source": "/api/:path*",
-      "destination": "https://gitglobe-api-production.up.railway.app/:path*"
-    }
-  ],
-  "headers": [
-    {
-      "source": "/assets/(.*)",
-      "headers": [
-        { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
-      ]
-    },
-    {
-      "source": "/",
-      "headers": [
-        { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
-      ]
-    },
-    {
-      "source": "/index.html",
-      "headers": [
-        { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
-      ]
+      "source": "/(.*)",
+      "destination": "https://gitglobe.yamantakasingh.workers.dev/$1",
+      "permanent": true
     }
   ]
 }

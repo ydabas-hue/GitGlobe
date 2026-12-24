@@ -1,130 +1,85 @@
 /**
- * Colour — an emission nebula.
- *
- * The body was an ice giant: latitudinal banding, methane cirrus, dark storm
- * ovals, lit by a sun. A nebula is the opposite object in every respect that
- * matters to a renderer, and the palette has to change with it:
- *
- *  1. **It emits, it does not reflect.** There is no albedo and no terminator.
- *     Brightness tracks density and ionisation, not the angle to a light.
- *  2. **Hue encodes excitation.** Real emission nebulae are not one colour:
- *     ionised hydrogen glows crimson-magenta, doubly-ionised oxygen glows
- *     teal. That two-hue tension is the thing that reads as "nebula" — a
- *     single-hue cloud reads as smoke.
- *  3. **Dust is foreground, not absence.** The dark rifts are opaque dust
- *     lanes in front of the glow, so they are near-black and hard-edged, not
- *     a fade to the background.
- *
- * The one rule carried over unchanged: everything here stays under roughly
- * 0.55 luminance. A hundred thousand nodes have to remain the brightest things
- * on screen, and a nebula is far easier to accidentally blow out than a planet
- * because it is emissive everywhere rather than only on the lit half.
+ * Every colour in the 3D scene: space, the planet, its regions and its lines.
+ * The interface's colours are in `index.css`; MARK must stay equal to `--text`.
  */
 
 type RGB = readonly [number, number, number];
 
-export const PLANET_SURFACE = {
-  /** The void between filaments. Almost pure black for an OLED techy look. */
-  deep: [0.008, 0.008, 0.016] as RGB,
-  /** Base gas: Very dark indigo/blue to keep the background clean. */
-  mid: [0.005, 0.005, 0.015] as RGB,
-  /** Mid-density emission — Dimmed techy cyan so dots pop. */
-  light: [0.01, 0.05, 0.06] as RGB,
-  /** Hot cores — Faint vivid cyan. */
-  pale: [0.02, 0.08, 0.08] as RGB,
-  /** Ionisation fronts — Dimmed neon magenta/pink for a subtle sharp contrast. */
-  cirrus: [0.08, 0.01, 0.05] as RGB,
-  /** Dust lanes. Opaque and near black to cut sharply through the neon. */
-  storm: [0.004, 0.004, 0.008] as RGB,
-} as const;
-
-/**
- * Per-domain tints for the great gas concentrations.
- *
- * These are the SAME TWELVE HUES as `DOMAIN_PALETTE` in `shaders.ts`, pulled
- * down in luminance and mixed toward the nebula's base indigo. That pairing is
- * the point: a domain's nodes and the medium they sit in now share a hue, so
- * the territory reads as those repositories' own region rather than as an
- * unrelated stripe of colour underneath them. Previously the two palettes were
- * chosen independently — nodes warm, terrain uniformly blue-violet — and a
- * territory's colour therefore told you nothing about the nodes on it.
- *
- * The old set stayed inside one hue family so a *planet* would read as one
- * body. A nebula has no body to hold together; it is a medium, and a medium can
- * carry hue variation without falling apart. So the constraint that forced
- * every domain toward blue is gone, and twelve distinguishable hues fit.
- *
- * Luminance lands between 0.28 and 0.41 — well under the 0.55 ceiling, so the
- * nodes still win.
- */
-export const DOMAIN_TERRAIN_TINT: readonly RGB[] = [
-  [0.10, 0.05, 0.09] as RGB, // AI / ML
-  [0.11, 0.08, 0.10] as RGB, // Web frontend
-  [0.10, 0.06, 0.05] as RGB, // Data and storage
-  [0.11, 0.09, 0.07] as RGB, // Infrastructure
-  [0.07, 0.07, 0.05] as RGB, // Languages and compilers
-  [0.07, 0.10, 0.10] as RGB, // Systems and embedded
-  [0.01, 0.08, 0.09] as RGB, // Data engineering
-  [0.04, 0.10, 0.13] as RGB, // Security
-  [0.03, 0.07, 0.12] as RGB, // Graphics and games
-  [0.09, 0.09, 0.13] as RGB, // Mobile
-  [0.08, 0.06, 0.12] as RGB, // Automation and tooling
-  [0.11, 0.08, 0.13] as RGB, // Science and numerics
+/** '#rrggbb' to 0-1 channels. Raw sRGB: these shaders do no colour conversion. */
+export const rgbOf = (hex: string): RGB => [
+  parseInt(hex.slice(1, 3), 16) / 255,
+  parseInt(hex.slice(3, 5), 16) / 255,
+  parseInt(hex.slice(5, 7), 16) / 255,
 ];
 
-/**
- * Night-side glow. On a gas giant there are no cities — this is aurora and
- * storm luminance, which is both physically reasonable and the thing that keeps
- * the dark limb from becoming a dead black crescent.
- */
-export const CITY_LIGHT: RGB = [0.451, 0.855, 1.0];
+export const SPACE = '#050706';
+/** Light added over SPACE by the galaxy: its arms, its core, and thin gas. */
+export const GALAXY = { cool: '#2f5a55', warm: '#c9854a', rose: '#5a3324' } as const;
+
+/** The bare ball, the poisoned air at its edge, and the fire in its rifts. */
+export const GLOBE = { body: '#1b1e1d', rim: '#4fce86', ember: '#ff6a1f', heat: '#ffd27a' } as const;
+
+/** The hovered or selected dot, and the main dependency lines. */
+export const MARK = '#f6f2ea';
+
+/** What a land is made of. Read by the terrain shader. */
+interface Land {
+  /** The region's dots and its swatch: the land's own light. */
+  light: string;
+  /** Ground in the hollows and on the heights. */
+  low: string;
+  high: string;
+  /** Size of its features: larger is finer. */
+  grain: number;
+  /** 0 rolling hills, 1 sharp ridges. */
+  ridge: number;
+  /** Height of the ground: a sea is flat. */
+  relief: number;
+  /** Light from inside the ground, as fire or glowing veins. */
+  veins: number;
+}
 
 /**
- * Atmosphere Outline
- * A solid black border/silhouette.
+ * A world stitched together from twelve lands, in the fixed order of `domains`
+ * in the manifest. Each is a different kind of ground, so a region is told apart
+ * by its terrain, its rift and its name, and not by hue alone.
  */
-export const ATMOSPHERE = {
-  edge: [0.0, 0.0, 0.0] as RGB, // Pure black
-  rim: [0.0, 0.0, 0.0] as RGB, // Pure black
-  scatter: [0.0, 0.0, 0.0] as RGB,
-} as const;
-
-/**
- * Arc colour by relationship type — the semantics of an edge, not decoration.
- *
- * Every arc was previously one colour, which meant the wires carried exactly
- * one bit: connected or not. The database has distinguished three kinds since
- * migration 002 and the renderer simply never saw them.
- *
- * The assignment is not arbitrary:
- *
- *  - **depends_on** is amber. It is the only DIRECTED relationship of the
- *    three — A needs B — and the travelling pulse already reads as flow along
- *    the wire. Warm reads as active, and amber is the one hue with no
- *    counterpart in the nebula behind it, so hard structural facts never
- *    camouflage against the medium.
- *  - **similar_to** is cyan. Semantic kinship is symmetric and passive, and
- *    cool recedes. It is also the most numerous kind by a wide margin, so it
- *    has to be the quietest or the globe turns into a ball of string.
- *  - **used_with** is violet. Co-occurrence sits between the two: evidence of
- *    a real relationship, but observed rather than declared.
- *
- * All three are brighter than the 0.55 surface ceiling because an arc has to
- * be legible crossing a lit region of the medium.
- */
-export const ARC_KIND_COLOR: readonly RGB[] = [
-  [1.0, 0.671, 0.259] as RGB, // 0 depends_on (outdegree) — amber
-  [0.302, 0.788, 0.847] as RGB, // 1 similar_to — cyan
-  [0.706, 0.510, 0.973] as RGB, // 2 used_with — violet
-  [0.9, 0.2, 0.5] as RGB,       // 3 dependent_on (indegree) — magenta
+export const LANDS: readonly Land[] = [
+  // Android and Kotlin: jungle
+  { light: '#8fdc8a', low: '#0a170c', high: '#33502a', grain: 9, ridge: 0.15, relief: 0.9, veins: 0 },
+  // Game development: desert
+  { light: '#f5c56b', low: '#4a2e14', high: '#a87840', grain: 5, ridge: 0.55, relief: 0.7, veins: 0 },
+  // iOS and macOS: glacier
+  { light: '#c4e8f7', low: '#2c4c5e', high: '#a9bfca', grain: 6, ridge: 0.8, relief: 1, veins: 0 },
+  // Cloud and databases: storm-worn slate
+  { light: '#a9bdd6', low: '#1c242e', high: '#64778c', grain: 6, ridge: 0.5, relief: 1, veins: 0 },
+  // Data science, HTML (mixed): amethyst
+  { light: '#bfa5f5', low: '#1a1430', high: '#574585', grain: 7, ridge: 0.95, relief: 1.1, veins: 0.15 },
+  // Security and blockchain: iron
+  { light: '#8fc7d9', low: '#12181c', high: '#4c5f69', grain: 8, ridge: 0.7, relief: 0.8, veins: 0 },
+  // PHP and Node.js: deep sea
+  { light: '#6fb0f7', low: '#051428', high: '#17466b', grain: 4, ridge: 0.1, relief: 0.3, veins: 0 },
+  // Rust, Linux and CLI: rust canyon
+  { light: '#f79a6c', low: '#3a140a', high: '#a84f28', grain: 6, ridge: 0.85, relief: 1.2, veins: 0 },
+  // Ruby, R and Julia: lava field
+  { light: '#ff7f74', low: '#170706', high: '#5c1d18', grain: 6, ridge: 0.7, relief: 1, veins: 1 },
+  // Deep learning: obsidian
+  { light: '#d896ee', low: '#0d0a13', high: '#3d2b52', grain: 7, ridge: 0.9, relief: 1, veins: 0.35 },
+  // React, Flutter, AI agents (mixed): shallow sea
+  { light: '#5fe0d0', low: '#04211f', high: '#1f5f58', grain: 5, ridge: 0.2, relief: 0.4, veins: 0 },
+  // Editors and desktops: bone badlands
+  { light: '#e6d6ac', low: '#382f23', high: '#94835f', grain: 7, ridge: 0.6, relief: 1.1, veins: 0 },
 ];
 
-/** Deep space: Pure black void so the starry globe stands out. */
-export const SPACE: RGB = [0.0, 0.0, 0.0];
+export const DOMAIN_PALETTE: readonly string[] = LANDS.map((land) => land.light);
 
-/** Nebula clouds in the background — removed for Alien X vibe. */
-export const NEBULA = {
-  warm: [0.0, 0.0, 0.0] as RGB, 
-  cool: [0.0, 0.0, 0.0] as RGB, 
-  core: [0.0, 0.0, 0.0] as RGB, 
-} as const;
+/**
+ * Line colour by relationship, indexed by edge kind. The detail panel shows the
+ * same colours beside its three lists.
+ */
+export const ARC_KIND_COLOR: readonly string[] = [
+  '#ff9d73', // 0 depends_on: what the selected project uses
+  '#5c6072', // 1 similar_to: not drawn
+  '#8d91a3', // 2 used_with: the same people star both
+  '#9cc4ff', // 3 dependent_on: what uses the selected project
+];

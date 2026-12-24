@@ -11,7 +11,7 @@ import { useGlobeStore } from '../store/useGlobeStore';
  * Two rules from the brief, both about not being annoying:
  *  - it must be skippable at any point;
  *  - it must never appear unbidden on a return visit. Seen-ness is persisted,
- *    and after that the only way back in is the "?" button in the topbar.
+ *    and after that the only way back in is "Help" in the topbar.
  */
 const SEEN_KEY = 'gitglobe.tutorialSeen';
 
@@ -36,20 +36,20 @@ export function hasSeenTutorial() {
 
 const STEPS = [
   {
-    title: 'Position means capability',
-    body: 'Every dot is a repository, placed by what it does rather than what it is called. Neighbours solve similar problems, so a crowded region is a crowded niche.',
+    title: 'Neighbours do similar work',
+    body: 'Every dot is a project, placed by what it does. Projects that solve the same problem sit together.',
   },
   {
     title: 'Move around',
-    body: 'Drag to orbit. Pinch or scroll to zoom. The globe keeps spinning on its own until you touch it.',
+    body: 'Drag to turn the globe. Scroll or pinch to zoom.',
   },
   {
-    title: 'Open a repository',
-    body: 'Tap a dot for its stars, language, description, and the projects that depend on it. Tap a dependency to travel there.',
+    title: 'Open a project',
+    body: 'Pick a dot to read what it does and see which projects depend on it. Pick one of those to travel there.',
   },
   {
     title: 'Narrow it down',
-    body: 'The strip along the top filters to one domain. The search box finds a project by name and flies you to it.',
+    body: 'Pick a region by its name on the globe or in the menu. In search, "Beginner friendly only" keeps projects that are easier to start on.',
   },
 ];
 
@@ -60,9 +60,12 @@ export function Tutorial() {
   const [step, setStep] = useState(0);
 
   // Auto-open once, and only for someone who has never seen it. Waiting for
-  // `entered` keeps it from stacking on top of the intro.
+  // `entered` keeps it from stacking on top of the intro. Someone who came for one
+  // place, by its address, sees that place first: on a phone this would cover it.
   useEffect(() => {
-    if (entered && !hasSeenTutorial()) setOpen(true);
+    const { selectedId, topic } = useGlobeStore.getState();
+    const cameForPlace = selectedId >= 0 || topic >= 0;
+    if (entered && !cameForPlace && !hasSeenTutorial()) setOpen(true);
   }, [entered, setOpen]);
 
   const close = () => {
@@ -87,36 +90,26 @@ export function Tutorial() {
   const s = STEPS[step];
 
   return (
-    <div className="tutorial" role="dialog" aria-modal="false" aria-label="How GitGlobe works">
-      <div className="tutorial__head">
-        <span className="tutorial__count">
-          {step + 1} / {STEPS.length}
-        </span>
-        <button className="tutorial__skip" onClick={close}>
-          Skip
-        </button>
-      </div>
-
-      <h2 className="tutorial__title">{s.title}</h2>
-      <p className="tutorial__body">{s.body}</p>
-
-      <div className="tutorial__dots" aria-hidden="true">
-        {STEPS.map((_, i) => (
-          <span key={i} className={i === step ? 'is-active' : undefined} />
-        ))}
-      </div>
+    <div className="tutorial card" role="dialog" aria-modal="false" aria-label="How GitGlobe works">
+      <h2>{s.title}</h2>
+      <p>{s.body}</p>
 
       <div className="tutorial__actions">
+        <span className="muted">
+          {step + 1} of {STEPS.length}
+        </span>
+        {!last && (
+          <button className="btn" onClick={close}>
+            Skip
+          </button>
+        )}
         {step > 0 && (
-          <button className="tutorial__back" onClick={() => setStep((i) => i - 1)}>
+          <button className="btn" onClick={() => setStep((i) => i - 1)}>
             Back
           </button>
         )}
-        <button
-          className="tutorial__next"
-          onClick={() => (last ? close() : setStep((i) => i + 1))}
-        >
-          {last ? 'Explore' : 'Next'}
+        <button className="btn btn--primary" onClick={() => (last ? close() : setStep((i) => i + 1))}>
+          {last ? 'Done' : 'Next'}
         </button>
       </div>
     </div>

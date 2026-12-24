@@ -1,23 +1,21 @@
+import { useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useGlobeStore } from '../store/useGlobeStore';
 import { sceneIndex } from '../globe/Scene';
-import { repoIdentity } from '../repo/names';
+import { labelOf, repoIdentity } from '../repo/names';
 import { rarity, scoresFor } from '../repo/scores';
-import { DOMAIN_PALETTE } from '../globe/shaders';
-import { degreeOf } from '../graph/format';
+import { DOMAIN_PALETTE } from '../globe/palette';
+import { linksOf } from '../graph/links';
 import { group } from './num';
 
-function rgb(i: number) {
-  const c = DOMAIN_PALETTE[i % DOMAIN_PALETTE.length];
-  return `rgb(${Math.round(c[0] * 255)}, ${Math.round(c[1] * 255)}, ${Math.round(c[2] * 255)})`;
-}
-
-const CARD_W = 232;
-const CARD_H = 118;
-const OFFSET = 26;
+const CARD_W = 240;
+const CARD_H = 130; // worst case, only used to decide which side has room
+const OFFSET = 22;
+const EDGE = 8;
 
 /**
- * Corner brackets locked onto the hovered node, plus a leader line to a card.
+ * A card for the hovered project, beside its dot. The dot's own marker is drawn by
+ * the point shader.
  *
  * Drawn in the HUD layer rather than in the scene: screen-space UI belongs in
  * the DOM, where it gets crisp text rendering, real fonts, and selectable
@@ -26,72 +24,52 @@ const OFFSET = 26;
 export function Reticle() {
   const anchor = useGlobeStore(useShallow((s) => s.anchor));
   const hoveredId = useGlobeStore((s) => s.hoveredId);
-  const selectedId = useGlobeStore((s) => s.selectedId);
+  const isSettled = useGlobeStore((s) => s.namesSettled);
+  useGlobeStore((s) => s.arrivals); // names and scores are read below, and may come while the card is open
+
+  // The card moves with its dot, and a hub has thousands of links to sort.
+  const graph = useGlobeStore((s) => s.graphReady) ? sceneIndex.graph : null;
+  const dependents = useMemo(
+    () => (graph && hoveredId >= 0 ? linksOf(graph, hoveredId).dependent.length : 0),
+    [graph, hoveredId],
+  );
 
   const ref = sceneIndex.resolve(hoveredId);
   if (!ref || !anchor.visible) return null;
 
   const identity = repoIdentity(ref.repoId, ref.domain);
   const domains = sceneIndex.manifest?.domains ?? [];
-  const graph = sceneIndex.graph;
-
-  const degree = graph ? degreeOf(graph, hoveredId) : { in: 0, out: 0 };
   // Same measured global scale as the detail panel. This card used to show an
   // in-corpus PageRank percentile labelled "top X%", which was both a different
   // number and a different meaning from the panel one click later.
   const scores = scoresFor(hoveredId);
-  const colour = rgb(ref.domain);
 
-  // Flip the card to whichever side has room, so it never runs off the edge.
+  // Flip the card to whichever side has room, and keep it on a narrow screen
+  // where neither side does.
   const flipX = anchor.x + OFFSET + CARD_W > window.innerWidth;
   const flipY = anchor.y + OFFSET + CARD_H > window.innerHeight;
-  const cardX = flipX ? anchor.x - OFFSET - CARD_W : anchor.x + OFFSET;
-  const cardY = flipY ? anchor.y - OFFSET - CARD_H : anchor.y + OFFSET;
+  const left = flipX ? anchor.x - OFFSET - CARD_W : anchor.x + OFFSET;
+  const cardX = Math.max(EDGE, Math.min(window.innerWidth - CARD_W - EDGE, left));
+  const cardY = anchor.y + (flipY ? -OFFSET : OFFSET);
 
   return (
-    <div className="reticle-root" aria-hidden="true">
-      <svg className="reticle-svg">
-        <line
-          x1={anchor.x}
-          y1={anchor.y}
-          x2={flipX ? cardX + CARD_W : cardX}
-          y2={cardY + (flipY ? CARD_H : 0)}
-          stroke={colour}
-          strokeWidth={1}
-          strokeOpacity={0.5}
-        />
-      </svg>
-
-      {/* A rotated square, as in the reference. Reads as a surveyed position
-          rather than a UI cursor, and stays legible over bright terrain. */}
-      <div className="reticle-pin" style={{ left: anchor.x, top: anchor.y }}>
-        <span className="reticle-pin__diamond" style={{ borderColor: colour }} />
-        <span className="reticle-pin__core" />
-      </div>
-
-      <div className="reticle-card" style={{ left: cardX, top: cardY, borderColor: colour }}>
-        <div className="reticle-card__name">
-          <span className="dot" style={{ background: colour }} />
-          {identity.name}
-        </div>
-        <div className="reticle-card__org">{identity.org}</div>
-        <dl className="reticle-card__stats">
-          <dt>domain</dt>
-          <dd style={{ color: colour }}>{domains[ref.domain] ?? '—'}</dd>
-          <dt>rank</dt>
-          <dd>{rarity(scores.starRank)}</dd>
-          {scores.score !== undefined && (
-            <>
-              <dt>score</dt>
-              <dd>{scores.score.toFixed(1)}</dd>
-            </>
-          )}
-          <dt>dependents</dt>
-          <dd>{group(degree.in)}</dd>
-          <dt>depends on</dt>
-          <dd>{group(degree.out)}</dd>
-        </dl>
-        {selectedId === hoveredId && <div className="reticle-card__pinned">↳ selected</div>}
+    <div className="reticle" aria-hidden="true">
+      <div
+        className="reticle__card card"
+        style={{ left: cardX, top: cardY, width: CARD_W, transform: flipY ? 'translateY(-100%)' : undefined }}
+      >
+        <strong>{labelOf(identity.name, isSettled)}</strong>
+        <span className="muted">{identity.org}</span>
+        <span className="region">
+          <span className="swatch" style={{ background: DOMAIN_PALETTE[ref.domain] }} />
+          {domains[ref.domain] ?? '—'}
+        </span>
+        {scores.starRank !== undefined && <span className="note">{rarity(scores.starRank)} by stars</span>}
+        {dependents > 0 && (
+          <span className="note">
+            {group(dependents)} {dependents === 1 ? 'project depends' : 'projects depend'} on it
+          </span>
+        )}
       </div>
     </div>
   );

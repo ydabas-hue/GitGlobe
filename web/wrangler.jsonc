@@ -1,0 +1,16 @@
+{
+  // Static files only. There is no `main`, so no Worker code runs and every
+  // request is a free static-asset request. Keep it that way: see INV-2 in
+  // docs/design/specs/2026-12-22-contributor-map-prd.md.
+  "name": "gitglobe",
+  "compatibility_date": "2026-12-22",
+  "workers_dev": true,
+  "assets": {
+    // A missing file answers 404 with dist/404.html as its body. The data code
+    // is safe with that: it checks the status and never reads the body of a
+    // failed request (src/data/fetch.ts). An index.html fallback would answer
+    // 200 and hand the search code a web page where it expects data.
+    "directory": "./dist",
+    "not_found_handling": "404-page"
+  }
+}

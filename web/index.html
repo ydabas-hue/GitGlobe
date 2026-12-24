@@ -5,14 +5,381 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
-  <title>GitGlobe</title>
+  <meta name="theme-color" content="#050706" />
+  <title>GitGlobe: a map of open-source projects</title>
   <meta name="description"
-    content="GitGlobe is an interactive 3D visualization of the world's largest code repository, connecting developers through the power of open-source collaboration." />
+    content="A globe of about 200,000 GitHub repositories, placed by what they do. Find open-source projects near the ones you know and see how they connect." />
+  <!-- Proves to Google Search Console who owns the site. Without it the access ends. -->
+  <meta name="google-site-verification" content="HN7gEmstmppDUfxO_Jqi_B_ZRwxwBG8zjpsyjBG2bnQ" />
+  <!-- `vite.config.ts` puts the live address where __SITE_URL__ stands. -->
+  <link rel="canonical" href="__SITE_URL__/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="GitGlobe" />
+  <meta property="og:title" content="GitGlobe: a map of open-source projects" />
+  <meta property="og:description"
+    content="A globe of about 200,000 GitHub repositories, placed by what they do. Find open-source projects near the ones you know and see how they connect." />
+  <meta property="og:url" content="__SITE_URL__/" />
+  <meta property="og:image" content="__SITE_URL__/og.jpg" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt"
+    content="The GitGlobe planet beside the words &quot;Find open-source projects near the ones you know&quot;" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="__SITE_URL__/og.jpg" />
+  <meta name="twitter:image:alt"
+    content="The GitGlobe planet beside the words &quot;Find open-source projects near the ones you know&quot;" />
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebSite",
+      "name": "GitGlobe",
+      "url": "__SITE_URL__/",
+      "description": "A map of open-source projects, placed on a globe by what they do.",
+      "author": [
+        { "@type": "Person", "name": "Yashasvi Dabas", "url": "https://github.com/ydabas-hue" },
+        { "@type": "Person", "name": "Mrityunjay Singh", "url": "https://github.com/yamantaka-singh" }
+      ]
+    }
+  </script>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/site.webmanifest" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <!-- `main.tsx` asks for the fonts, so that a slow answer does not keep the page blank. -->
+  <!-- Before the first paint: whoever has seen the word burst, or wants no motion, gets the first
+       screen at once. Not right after the keys of a hard refresh: then the note is the time of
+       them, and this page was asked for within a second. `src/loading/seen.ts` writes the note
+       and reads the class. `public/_headers` allows this one script by its fingerprint:
+       `seen.test.ts` says what that is when it changes. -->
+  <script>try{(matchMedia('(prefers-reduced-motion: reduce)').matches||(t=>t&&!(Math.abs(Date.now()-performance.now()-t)<1000))(localStorage.getItem('gitglobe.seen')))&&document.documentElement.classList.add('seen')}catch{}</script>
+  <!-- The words in #root, for a visitor the script never reaches. -->
+  <style>
+    /* Dark until the script is here, with the words of `loading/LoadingScreen.tsx`. */
+    .boot-cover {
+      position: fixed;
+      inset: 0;
+      margin: 0;
+      font: 14px/20px Georgia, serif;
+      color: #f6f2ea;
+      background: #050706;
+    }
+
+    .boot-cover span {
+      position: absolute;
+      right: 0;
+      bottom: max(20px, env(safe-area-inset-bottom));
+      left: 0;
+      text-align: center;
+      animation: come-up 300ms 350ms backwards;
+    }
+
+    /* The loading screen: GLOBE. It stands here and not in the script, so that the whole word
+       is there with the page, unlit. The page lights the G, `src/loading/` lights the others
+       and lets them go. On an upright screen the word runs from top to bottom.
+
+       The planet takes the place of the O at the same size, so `inTheWord` in
+       `src/globe/opening.ts` has the same numbers: 44% of the height, and `--cap`. */
+    .word {
+      position: fixed;
+      inset: 0;
+      z-index: 13;
+      overflow: hidden;
+      container-type: size;
+      transform-origin: 50% 44%;
+      pointer-events: none;
+      animation: come-up 300ms backwards;
+    }
+
+    .word[hidden],
+    .seen .word {
+      display: none;
+    }
+
+    /* Pictures of the planet and its sky: `src/loading/poster.ts`. They play the start, and
+       stand in for the map until it is there. They lie over the map and under the words.
+       The planet is where `firstScreen` in `src/globe/opening.ts` puts the real one: change
+       both together. The ball fills 1/1.2 of its picture, and the rest is air. */
+    .poster {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      overflow: hidden;
+      container-type: size;
+      pointer-events: none;
+      transition: opacity 600ms, visibility 600ms;
+    }
+
+    .poster[hidden] {
+      display: none;
+    }
+
+    /* From the show on the map may be under it, half made. */
+    .poster--on,
+    .seen .poster {
+      background: #050706;
+    }
+
+    .poster--off {
+      visibility: hidden;
+      opacity: 0;
+    }
+
+    .poster img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+
+    .poster__sky {
+      object-fit: cover;
+    }
+
+    .poster__planet {
+      --r: min(60cqh, 42cqw);
+      position: absolute;
+      top: calc(58cqh - 1.2 * var(--r));
+      left: calc(50cqw + min(33cqw, 528px) - 1.2 * var(--r));
+      width: calc(2.4 * var(--r));
+      height: calc(2.4 * var(--r));
+    }
+
+    @container (max-aspect-ratio: 0.9999) {
+      .poster__planet {
+        --r: min(72cqw, 37cqh);
+        top: calc(max(40cqh, 290px) - 0.2 * var(--r));
+        left: calc(50cqw - 1.2 * var(--r));
+      }
+    }
+
+    .poster__sky,
+    .poster__planet,
+    .poster__rifts,
+    .poster__full {
+      opacity: 0;
+    }
+
+    .seen .poster__sky,
+    .seen .poster__planet,
+    .seen .poster__full {
+      opacity: 1;
+    }
+
+    /* The bare ball stays under the finished one, which may still be on its way. */
+    .seen .poster__rifts {
+      display: none;
+    }
+
+    @keyframes come-up {
+      from {
+        opacity: 0;
+      }
+    }
+
+    @keyframes light-up {
+      to {
+        opacity: 1;
+      }
+    }
+
+    .word__side,
+    .word__letter {
+      --cap: min(18cqw, 38cqh); /* the height of a letter */
+    }
+
+    .word__side {
+      position: absolute;
+      top: 44%;
+      display: flex;
+      gap: calc(0.13 * var(--cap));
+      transform: translateY(-50%);
+    }
+
+    .word__side:first-child {
+      right: calc(50% + 0.63 * var(--cap));
+    }
+
+    .word__side:last-child {
+      left: calc(50% + 0.63 * var(--cap));
+    }
+
+    .word__letter {
+      height: var(--cap);
+      opacity: 0.14;
+    }
+
+    .word__letter[data-letter='G'] {
+      animation: light-up 350ms 200ms ease-in-out forwards;
+    }
+
+    .word__letter[data-letter='O'] {
+      position: absolute;
+      top: 44%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+    }
+
+    .word__letter svg {
+      display: block;
+      height: 100%;
+      fill: none;
+      stroke: #f6f2ea;
+      stroke-width: 17;
+    }
+
+    /* The cracks in the O before it bursts: `src/loading/buildUp.ts`. */
+    .word__crack {
+      position: absolute;
+      inset: 0;
+    }
+
+    .word__letter .word__crack svg {
+      fill: #ff6a1f;
+      stroke: none;
+    }
+
+    /* What the O bursts into: `src/loading/burst.ts`. */
+    .word__bit {
+      position: absolute;
+      opacity: 0;
+      will-change: transform, opacity;
+    }
+
+    .word__bit svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    @container (max-aspect-ratio: 1) {
+      .word__side,
+      .word__letter {
+        --cap: min(38cqw, 12.2cqh);
+      }
+
+      .word__side {
+        flex-direction: column;
+        align-items: center;
+        gap: calc(0.28 * var(--cap));
+        transform: translateX(-50%);
+      }
+
+      .word__side:first-child {
+        top: auto;
+        right: auto;
+        bottom: calc(56% + 0.78 * var(--cap));
+        left: 50%;
+      }
+
+      .word__side:last-child {
+        top: calc(44% + 0.78 * var(--cap));
+        left: 50%;
+      }
+    }
+
+    /* A browser too old for these sizes shows the words below alone. */
+    @supports not (width: 1cqw) {
+      .word,
+      .poster__planet {
+        display: none;
+      }
+    }
+
+    .boot {
+      visibility: hidden;
+      max-width: 40rem;
+      margin: 0 auto;
+      padding: 48px 24px;
+      font: 17px/1.6 Lora, Georgia, serif;
+      color: #f6f2ea;
+    }
+
+    .boot h1 {
+      font: 500 clamp(28px, 7vw, 40px)/1.25 Poppins, Arial, sans-serif;
+    }
+
+    .boot p {
+      margin-top: 16px;
+    }
+
+    .boot a {
+      display: inline-block;
+      margin-right: 24px;
+      padding: 12px 0;
+      line-height: 20px;
+      color: inherit;
+    }
+  </style>
+  <noscript>
+    <style>
+      /* The app's stylesheet stops the page scrolling and comes after this one. */
+      html,
+      body,
+      #root {
+        height: auto !important;
+        overflow: auto !important;
+      }
+
+      .boot-cover {
+        display: none;
+      }
+
+      .word,
+      .poster {
+        display: none;
+      }
+
+      .boot {
+        visibility: visible;
+      }
+    </style>
+  </noscript>
 </head>
 
-<body>
-  <div id="root"></div>
-  <noscript>GitGlobe needs JavaScript and WebGL.</noscript>
+<body style="margin:0;background:#050706">
+  <!-- React replaces all of this. Until then only the cover shows. -->
+  <div id="root">
+    <p class="boot-cover"><span>Loading the map</span></p>
+    <main class="boot">
+      <h1>Find open-source projects near the ones you know</h1>
+      <p>200,000 GitHub projects on one planet. Projects that do the same work share the same ground.</p>
+      <noscript>
+        <p>The map needs JavaScript and WebGL.</p>
+      </noscript>
+      <p><a href="/topics/">All topics</a> <a href="/about/">About GitGlobe</a></p>
+    </main>
+  </div>
+  <div id="poster" class="poster" aria-hidden="true">
+    <picture>
+      <source media="(orientation: portrait)" srcset="/src/loading/pictures/sky-tall.webp" />
+      <img class="poster__sky" src="/src/loading/pictures/sky-wide.webp" alt="" fetchpriority="high" decoding="sync" />
+    </picture>
+    <div class="poster__planet">
+      <img class="poster__bare" src="/src/loading/pictures/planet-bare.webp" alt="" fetchpriority="high" decoding="sync" />
+      <picture>
+        <source media="(orientation: portrait)" srcset="/src/loading/pictures/planet-rifts-tall.webp" />
+        <img class="poster__rifts" src="/src/loading/pictures/planet-rifts-wide.webp" alt="" />
+      </picture>
+      <picture>
+        <source media="(orientation: portrait)" srcset="/src/loading/pictures/planet-full-tall.webp" />
+        <img class="poster__full" src="/src/loading/pictures/planet-full-wide.webp" alt="" fetchpriority="high" decoding="sync" />
+      </picture>
+    </div>
+  </div>
+  <!-- The loading screen: see `.word` above and `src/loading/`. -->
+  <div id="word" class="word" aria-hidden="true">
+    <div class="word__side">
+      <div class="word__letter" data-letter="G"><svg viewBox="0 0 101 100"><path d="M80.5 22.5A41.5 41.5 0 1 0 91.5 52H54" /></svg></div>
+      <div class="word__letter" data-letter="L"><svg viewBox="0 0 58 100"><path d="M8.5 0V91.5H58" /></svg></div>
+    </div>
+    <div class="word__letter" data-letter="O"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="41.5" /></svg></div>
+    <div class="word__side">
+      <div class="word__letter" data-letter="B"><svg viewBox="0 0 71 100"><path d="M8.5 0V100M8.5 8.5H37A20 20 0 0 1 37 48.5H8.5M8.5 48.5H41A21.5 21.5 0 0 1 41 91.5H8.5" /></svg></div>
+      <div class="word__letter" data-letter="E"><svg viewBox="0 0 62 100"><path d="M8.5 0V100M8.5 8.5H61M8.5 49.5H55M8.5 91.5H62" /></svg></div>
+    </div>
+  </div>
   <script type="module" src="/src/main.tsx"></script>
 </body>
 

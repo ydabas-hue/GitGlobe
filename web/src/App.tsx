@@ -1,56 +1,61 @@
 import { Suspense, useEffect, useRef, useState, type ComponentType } from 'react';
 import { Canvas } from '@react-three/fiber';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as THREE from 'three';
 
 import { SPACE } from './globe/palette';
+import { goLite } from './perf/lite';
+import { TIER_BUDGET } from './perf/useDeviceTier';
+import { useGlobeStore } from './store/useGlobeStore';
 
+import { makeRenderer } from './globe/renderer';
+import type { Trouble } from './globe/trouble';
 import { Scene } from './globe/Scene';
 import { Hud } from './ui/Hud';
 
 const DEV = import.meta.env.DEV;
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      refetchOnWindowFocus: false,
+      staleTime: 60 * 1000,
+    },
+  },
+});
 
 // Set to true when performance debugging is needed
 const SHOW_PERF = false;
 
 /** Automatic rebuilds allowed after a lost WebGL context, before giving up. */
 const MAX_GL_RECOVERIES = 2;
+/** A context lost this soon was lost to the work of the start, and not to a phone that wants its memory back. */
+const START_MS = 30_000;
+/** The browser has this long to give a lost context back. */
+const RESTORE_MS = 8000;
 
 /**
  * Renderer config is a decision, not a default (web3d-scene-architect Rule 3):
  *
- *  - `dpr={[1, 2]}` — uncapped devicePixelRatio on a 3x display is 9x the
- *    fragments. The device tier tightens this further at runtime.
- *  - `antialias: false` — MSAA does nothing useful for GL_POINTS (the shader
- *    already produces a soft radial edge) and costs real fill rate.
+ *  - `dpr` — uncapped devicePixelRatio on a 3x display is 9x the fragments, so
+ *    the device tier caps it, and it steps down if the frame rate falls.
  *  - `alpha: false` — the canvas covers the viewport and paints its own
  *    background, so there is no blend pass to pay for.
- *  - `frameloop="always"` — there is continuous idle rotation and a benchmark
+ *  - `frameloop="always"` once the first screen comes in — there is continuous idle rotation and a benchmark
  *    that must record real frame deltas. "demand" would produce the classic
  *    "it only animates when I move the mouse" bug.
  *  - `depth: true`, near/far kept tight — a 0.01..100 range on a unit sphere
  *    keeps depth precision high enough that the core sphere occludes cleanly.
  */
-/**
- * Is WebGL actually available?
- *
- * Roughly 8% of sessions cannot render a canvas — old hardware, blocklisted
- * drivers, hardware acceleration switched off, some locked-down enterprise
- * browsers. Without this check they get a black rectangle and no explanation,
- * which is indistinguishable from the site being broken.
- */
-function hasWebGL() {
-  try {
-    const c = document.createElement('canvas');
-    return !!(c.getContext('webgl2') || c.getContext('webgl'));
-  } catch {
-    return false;
-  }
-}
-
-export function App() {
+/** `onTrouble` hears of it when there can be no map after all. */
+export function App({ onTrouble }: { onTrouble: (trouble: Trouble) => void }) {
   const wrapper = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(true);
-  const [webgl] = useState(hasWebGL);
+  // While the map loads, the planet stands still under the picture of it. Drawing it over and
+  // over would only keep the graphics chip from making it.
+  const isWaiting = useGlobeStore((s) => !s.revealed && s.loadError === null);
+  const dprCap = useGlobeStore((s) => TIER_BUDGET(s.tier).dprCap);
+  const dprScale = useGlobeStore((s) => s.dprScale);
   const [contextLost, setContextLost] = useState(false);
   // Bumping this remounts the canvas, which is what actually rebuilds the GPU
   // resources a context loss destroyed.
@@ -59,6 +64,11 @@ export function App() {
   // rebuilding 198,731 points on every restore would just lose it again in a
   // loop. After a couple of attempts, stop and leave the notice up.
   const recoveries = useRef(0);
+  /** When the page was last out of sight. */
+  const hiddenAt = useRef(-Infinity);
+  const restoreTimer = useRef(0);
+
+  useEffect(() => () => window.clearTimeout(restoreTimer.current), []);
 
   // Stop rendering when the canvas is off-screen or the tab is backgrounded.
   // Free performance, and the difference between a page that drains a laptop
@@ -68,7 +78,10 @@ export function App() {
     if (!el) return;
     const io = new IntersectionObserver(([e]) => setVisible(e.isIntersecting), { threshold: 0 });
     io.observe(el);
-    const onVisibility = () => setVisible(!document.hidden && document.visibilityState === 'visible');
+    const onVisibility = () => {
+      hiddenAt.current = performance.now();
+      setVisible(!document.hidden && document.visibilityState === 'visible');
+    };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       io.disconnect();
@@ -76,44 +89,27 @@ export function App() {
     };
   }, []);
 
-  if (!webgl) {
-    return (
-      <div className="app">
-        <div className="app__fallback" role="alert">
-          <h1>GitGlobe needs WebGL</h1>
-          <p>
-            This browser can't render the globe. It usually means hardware acceleration is
-            switched off, or the GPU driver is blocked.
-          </p>
-          <p className="muted">
-            Try enabling hardware acceleration in your browser settings, or open the site in a
-            recent version of Chrome, Firefox, Edge, or Safari.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="app" ref={wrapper}>
       <Canvas
         key={glKey}
-        frameloop={visible ? 'always' : 'never'}
-        dpr={[1, 2]}
-        gl={{
-          antialias: false,
+        frameloop={!visible ? 'never' : isWaiting ? 'demand' : 'always'}
+        dpr={Math.min(window.devicePixelRatio, dprCap) * dprScale}
+        flat
+        gl={(defaults) => makeRenderer({
+          ...defaults,
+          // The planet's edge and the rubble need it on an ordinary screen. On a
+          // sharp one the pixels are small enough, and it would cost four times more.
+          antialias: window.devicePixelRatio < 2,
           alpha: false,
           depth: true,
           stencil: false,
           powerPreference: 'high-performance',
-          toneMapping: THREE.NoToneMapping,
-        }}
+        } as Parameters<typeof makeRenderer>[0], onTrouble)}
         camera={{ fov: 40, near: 0.0001, far: 100, position: [0, 0.7, 2.6] }}
         onCreated={({ gl }) => {
-          // Not quite black. Pure #000 makes the atmosphere rim look like a
-          // sticker cut out and pasted on; a few points of blue give it
-          // somewhere to fall off to.
-          gl.setClearColor(new THREE.Color(...SPACE), 1);
+          gl.setClearColor(new THREE.Color(SPACE), 1);
+          const startedAt = performance.now();
 
           // The browser drops the WebGL context on memory pressure and — most
           // commonly — when iOS Safari backgrounds the tab for a while. The
@@ -139,6 +135,11 @@ export function App() {
             e.preventDefault();
             if (isStale()) return;
             setContextLost(true);
+            if (performance.now() - startedAt > START_MS || hiddenAt.current > startedAt) return;
+            goLite();
+            const { tier, setTier } = useGlobeStore.getState();
+            if (tier === 'high') setTier('mid');
+            restoreTimer.current = window.setTimeout(onTrouble, RESTORE_MS, { cause: 'stopped', reason: '' });
           };
 
           // Restoring the context is not the same as restoring the scene.
@@ -152,6 +153,7 @@ export function App() {
           // minus the user having to know to do it.
           const onRestored = () => {
             if (isStale()) return;
+            window.clearTimeout(restoreTimer.current);
             if (recoveries.current >= MAX_GL_RECOVERIES) return; // leave the notice up
             recoveries.current += 1;
             setContextLost(false);
@@ -168,13 +170,15 @@ export function App() {
       </Canvas>
       {contextLost && (
         <div className="app__fallback" role="status">
-          <p>Rendering paused — restoring the globe…</p>
+          <p>Restoring the globe…</p>
           <p className="muted">
             If this doesn't clear in a few seconds, reload the page.
           </p>
         </div>
       )}
-      <Hud />
+      <QueryClientProvider client={queryClient}>
+        <Hud />
+      </QueryClientProvider>
     </div>
   );
 }

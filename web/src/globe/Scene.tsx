@@ -1,32 +1,49 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { useThree } from '@react-three/fiber';
+import { useFrame, useThree } from '@react-three/fiber';
 // Narrow import: drei is large and its barrel file pulls in far more than this.
 import { PerformanceMonitor } from '@react-three/drei/core/PerformanceMonitor';
 
-import { Nebula, Planet, Starfield } from './Backdrop';
-import { usePlanetTexture } from './usePlanetTexture';
+import { Planet } from './Backdrop';
+import { whenFinished } from './finished';
+import { allMade, compiled } from './making';
+import { Marker } from './Marker';
+import { Rubble } from './Rubble';
+import { Sky } from './Sky';
+import { live, useFraming, useGlobeMotion } from './motion';
+import { useMapNames } from './useMapNames';
 import { PointCloud, type PointCloudHandle } from './PointCloud';
-import { ArcLayer, ArcPool, AMBIENT_STYLE, FOCUS_STYLE, type ArcEndpoints } from './ArcLayer';
+import { ArcLayer, ArcPool, type ArcEndpoints } from './ArcLayer';
 import { usePicking } from './usePicking';
 import { useAnchor } from './useAnchor';
+import { goToProject } from '../camera/goTo';
 import { Rig, globeCamera } from '../camera/Rig';
 import { Benchmark } from '../bench/Benchmark';
 import { useDeviceTier, TIER_BUDGET } from '../perf/useDeviceTier';
-import { fetchBand, fetchManifest, type LoadedBand, type TileManifest } from '../tile/loader';
-import { fetchGraph, sortedRanks } from '../graph/loader';
-import { neighboursOf, type RepoGraph, EDGE_SIMILAR_TO } from '../graph/format';
+import { fetchManifest, type LoadedBand, type TileManifest } from '../tile/loader';
+import { type Load, loadOpening, loadRest } from '../tile/order';
+import type { RepoGraph } from '../graph/format';
+import { linesOf, MAX_LINES } from '../graph/links';
 import { dequantisePhi, dequantiseTheta } from '../tile/format';
 import { useGlobeStore } from '../store/useGlobeStore';
 
 export const GLOBE_RADIUS = 1;
-const FOCUS_ARC_CAPACITY = 256;
+/** Places in `ARC_KIND_COLOR`. */
+const ARC_KIND = { dependency: 0, together: 2, dependent: 3 } as const;
+/** How long the cursor rests on a project before its lines are drawn. Without a
+    pause, crossing the map flashes every web under the cursor. */
+const HOVER_MS = 140;
+const NO_BANDS: readonly LoadedBand[] = [];
+/** While the map loads, each change is drawn this many times: what arrives with it is ready a frame later. */
+const DRAWS_PER_CHANGE = 4;
 
 export interface PointRef {
   id: number;
   repoId: number;
   band: number;
   domain: number;
+  /** Index into the manifest's clusters. */
+  cluster: number;
   direction: THREE.Vector3;
 }
 
@@ -39,7 +56,6 @@ export const sceneIndex = {
   manifest: null as TileManifest | null,
   bands: [] as LoadedBand[],
   graph: null as RepoGraph | null,
-  sortedRanks: null as Float32Array | null,
 
   resolve(globalId: number): PointRef | null {
     if (globalId < 0) return null;
@@ -54,6 +70,7 @@ export const sceneIndex = {
         repoId: b.tile.repoId[local],
         band: b.band,
         domain: b.tile.domain[local],
+        cluster: b.cluster[local],
         direction: new THREE.Vector3(st * Math.cos(phi), Math.cos(theta), st * Math.sin(phi)),
       };
     }
@@ -80,31 +97,30 @@ export function Scene() {
   const scene = useThree((s) => s.scene);
   const camera = useThree((s) => s.camera);
   const tier = useGlobeStore((s) => s.tier);
-  const showAmbientArcs = useGlobeStore((s) => s.showAmbientArcs);
+  const loadAttempt = useGlobeStore((s) => s.loadAttempt);
+  const planetWanted = useGlobeStore((s) => s.planetWanted);
 
-  const [bands, setBands] = useState<LoadedBand[]>([]);
+  const [arrived, setBands] = useState<LoadedBand[]>([]);
+  // Putting them on the planet stops the page for a moment, so it waits until
+  // everything is here.
+  const bands = planetWanted ? arrived : NO_BANDS;
   const [clouds, setClouds] = useState<PointCloudHandle[]>([]);
   const [graphVersion, setGraphVersion] = useState(0);
   const cloudMap = useRef(new Map<number, PointCloudHandle>());
 
   useDeviceTier();
+  // The first bands come all at once, when the map can open.
+  const complete = bands.length > 0;
+  useFraming();
+  useGlobeMotion(complete);
   useAnchor(GLOBE_RADIUS);
+  useMapNames();
 
-  // Terrain is baked from the cluster centres, so it can only be built once the
-  // manifest has arrived. Continents grow where the repositories actually are.
-  const [manifestState, setManifestState] = useState<TileManifest | null>(null);
-  const surface = usePlanetTexture(manifestState, tier);
+  const focusPool = useMemo(() => new ArcPool(MAX_LINES, GLOBE_RADIUS), []);
 
-  const ambientPool = useMemo(
-    () => new ArcPool(TIER_BUDGET(tier).ambientArcs, GLOBE_RADIUS, AMBIENT_STYLE),
-    [tier],
-  );
-  const focusPool = useMemo(() => new ArcPool(FOCUS_ARC_CAPACITY, GLOBE_RADIUS, FOCUS_STYLE), []);
-
-  useEffect(() => () => ambientPool.dispose(), [ambientPool]);
   useEffect(() => () => focusPool.dispose(), [focusPool]);
 
-  // ---- load tiles then graph ------------------------------------------------
+  // ---- load what opens the map, then the rest ------------------------------------------------
   useEffect(() => {
     const ac = new AbortController();
     let cancelled = false;
@@ -114,35 +130,41 @@ export function Scene() {
         const manifest = sceneIndex.manifest ?? (await fetchManifest(ac.signal));
         if (cancelled) return;
         sceneIndex.manifest = manifest;
-        setManifestState(manifest);
 
-        const maxBand = TIER_BUDGET(tier).maxBand;
-        const loaded: LoadedBand[] = [];
-        for (let b = 0; b <= maxBand; b++) {
-          const existing = sceneIndex.bands.find((x) => x.band === b);
-          const band = existing ?? (await fetchBand(manifest, b, ac.signal));
-          if (cancelled) return;
-          loaded.push(band);
-          sceneIndex.bands = [...loaded];
-          setBands([...loaded]);
-          const total = loaded.reduce((sum, x) => sum + x.tile.count, 0);
-          useGlobeStore.getState().setLoaded(loaded.map((x) => x.band), total);
-        }
-
-        // Graph last: it is the largest single file and the globe is already
-        // interactive without it.
-        if (!sceneIndex.graph && manifest.graph) {
-          const graph = await fetchGraph(manifest.graph.file, manifest.layoutVersion, ac.signal);
-          if (cancelled) return;
-          sceneIndex.graph = graph;
-          sceneIndex.sortedRanks = sortedRanks(graph);
-          setGraphVersion((v) => v + 1);
-          useGlobeStore.getState().setGraphReady(true, graph.ambientCount);
-        }
-
+        const load: Load = {
+          manifest,
+          maxBand: TIER_BUDGET(tier).maxBand,
+          known: sceneIndex.bands,
+          signal: ac.signal,
+          onBand: (band) => {
+            if (cancelled) return;
+            if (!sceneIndex.bands.some((x) => x.band === band.band)) sceneIndex.bands = [...sceneIndex.bands, band];
+            const placed = sceneIndex.bands;
+            setBands(placed);
+            useGlobeStore.getState().setLoaded(placed.reduce((sum, x) => sum + x.tile.count, 0));
+            // A smaller project may be open already, from search. Now there is a place to fly to.
+            const { selectedId, revealed } = useGlobeStore.getState();
+            if (revealed && selectedId >= band.idOffset && selectedId < band.idOffset + band.tile.count) goToProject(selectedId);
+          },
+          onGraph: (graph) => {
+            sceneIndex.graph = graph;
+            setGraphVersion((v) => v + 1);
+            useGlobeStore.getState().setGraphReady(true);
+          },
+        };
+        const opened = await loadOpening(load, location.search);
+        if (cancelled) return;
+        useGlobeStore.getState().setCanOpen();
+        void loadRest(load, opened);
         useGlobeStore.getState().setLoadError(null);
       } catch (err) {
         if ((err as Error).name === 'AbortError' || cancelled) return;
+        // The other files have no use without this one.
+        ac.abort();
+        // A deploy in the middle of a load leaves files of two versions, so the
+        // next try starts from a new manifest.
+        sceneIndex.manifest = null;
+        sceneIndex.bands = [];
         useGlobeStore.getState().setLoadError((err as Error).message);
       }
     })();
@@ -151,86 +173,60 @@ export function Scene() {
       cancelled = true;
       ac.abort();
     };
-  }, [tier]);
+  }, [tier, loadAttempt]);
 
-  // ---- ambient backbone -----------------------------------------------------
-  useEffect(() => {
-    const graph = sceneIndex.graph;
-    if (!graph || bands.length === 0) return;
-
-    if (!showAmbientArcs) {
-      ambientPool.clear();
-      return;
-    }
-
-    const a = new THREE.Vector3();
-    const b = new THREE.Vector3();
-    const arcs: ArcEndpoints[] = [];
-    const limit = Math.min(graph.ambientCount, ambientPool.capacity);
-
-    for (let i = 0; i < limit; i++) {
-      const nodeA = graph.ambient[i * 2];
-      const nodeB = graph.ambient[i * 2 + 1];
-      // Endpoints can fall outside the loaded LOD bands on a low tier. Skipping
-      // is correct — an arc to a node that isn't drawn points at nothing.
-      if (!sceneIndex.directionInto(nodeA, a) || !sceneIndex.directionInto(nodeB, b)) continue;
-      arcs.push({
-        a: a.clone(),
-        b: b.clone(),
-        weight: 1 - i / limit,
-        nodeA,
-        nodeB,
-        kind: -1,
-      });
-    }
-
-    ambientPool.setArcs(arcs);
-    useGlobeStore.getState().setGraphReady(true, arcs.length);
-  }, [graphVersion, bands, showAmbientArcs, ambientPool]);
-
-  // ---- focus arcs on hover --------------------------------------------------
+  // ---- lines of the open project, or the one under the cursor ---------------
   useEffect(() => {
     const a = new THREE.Vector3();
     const b = new THREE.Vector3();
 
-    const unsubscribe = useGlobeStore.subscribe((state, prev) => {
-      if (state.hoveredId === prev.hoveredId && state.selectedId === prev.selectedId) return;
-
-      // Selection pins the web; hover previews it. Pinning matters because the
-      // arcs vanish the moment you move the cursor toward them otherwise.
-      const focus = state.selectedId >= 0 ? state.selectedId : state.hoveredId;
-      ambientPool.setFocus(focus);
+    let drawn = NaN; // nothing yet, not even that no project is open
+    let timer = 0;
+    const draw = (focus: number) => {
+      if (focus === drawn) return;
+      drawn = focus;
+      live.uGrow.value = 0;
 
       const graph = sceneIndex.graph;
       if (!graph || focus < 0 || !sceneIndex.directionInto(focus, a)) {
         focusPool.clear();
-        useGlobeStore.getState().setFocusArcCount(0);
         return;
       }
 
-      const neighbours = neighboursOf(graph, focus, FOCUS_ARC_CAPACITY);
       const arcs: ArcEndpoints[] = [];
       const origin = a.clone();
-      for (const n of neighbours) {
-        if (n.kind === EDGE_SIMILAR_TO) continue;
-        if (!sceneIndex.directionInto(n.node, b)) continue;
+      for (const { node, weight, relation } of linesOf(graph, focus)) {
+        if (!sceneIndex.directionInto(node, b)) continue;
 
+        const isOut = relation !== 'dependent';
         arcs.push({
-          a: n.outgoing ? origin : b.clone(),
-          b: n.outgoing ? b.clone() : origin,
-          weight: 0.35 + 0.65 * (n.weight / 32767),
-          nodeA: n.outgoing ? focus : n.node,
-          nodeB: n.outgoing ? n.node : focus,
-          kind: (n.kind === 0 && !n.outgoing) ? 3 : n.kind,
+          a: isOut ? origin : b.clone(),
+          b: isOut ? b.clone() : origin,
+          weight: 0.35 + 0.65 * (weight / 32767),
+          kind: ARC_KIND[relation],
         });
       }
-      console.log('Focus arcs generated:', arcs.length);
       focusPool.setArcs(arcs);
-      useGlobeStore.getState().setFocusArcCount(arcs.length);
+    };
+
+    // This runs again when the lines or more projects arrive, and one may be open by then.
+    const { selectedId, hoveredId } = useGlobeStore.getState();
+    draw(selectedId >= 0 ? selectedId : hoveredId);
+
+    const unsubscribe = useGlobeStore.subscribe((state, prev) => {
+      if (state.hoveredId === prev.hoveredId && state.selectedId === prev.selectedId) return;
+      window.clearTimeout(timer);
+      // An open project keeps its lines while the cursor moves over others.
+      if (state.selectedId >= 0) draw(state.selectedId);
+      else if (state.hoveredId < 0) draw(-1);
+      else timer = window.setTimeout(draw, HOVER_MS, state.hoveredId);
     });
 
-    return unsubscribe;
-  }, [ambientPool, focusPool]);
+    return () => {
+      window.clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [focusPool, graphVersion, bands]);
 
   // ---- point clouds ---------------------------------------------------------
   const handleReady = useCallback((handle: PointCloudHandle) => {
@@ -245,12 +241,51 @@ export function Scene() {
 
   usePicking(clouds, true);
 
+  // ---- while the map loads: draw what changed, and say when it is there ----------
+  const revealed = useGlobeStore((s) => s.revealed);
+  const invalidate = useThree((s) => s.invalidate);
+  useEffect(() => {
+    if (!revealed) invalidate(DRAWS_PER_CHANGE);
+  }, [revealed, bands, clouds, graphVersion, invalidate]);
+
+  const settled = useGlobeStore((s) => s.settled);
+
+  // Nothing is drawn before all of it is made: a program that is needed at once stops the page.
+  const isPlaced = complete && clouds.length === bands.length;
+  const [isMade, setIsMade] = useState(false);
+  useEffect(() => {
+    if (!isPlaced || isMade) return;
+    let isGone = false;
+    void Promise.all([allMade(), compiled(gl, scene, camera)]).then(() => {
+      if (isGone) return;
+      setIsMade(true);
+      invalidate(DRAWS_PER_CHANGE);
+    });
+    return () => {
+      isGone = true;
+    };
+  }, [isPlaced, isMade, gl, scene, camera, invalidate]);
+
+  // The map can take over from the picture before all is made: `MAKE_MS` in `watch.ts`. Then what
+  // there is of the planet is better than an empty sky. Not after a lost context, where the map
+  // was open before: that planet is made anew in the background.
+  const [isRebuild] = useState(revealed);
+  const isLate = revealed && !isRebuild;
+
+  const draws = useRef(0);
+  useFrame(() => {
+    if (!isPlaced || !isMade) draws.current = 0;
+    else if (draws.current < DRAWS_PER_CHANGE && ++draws.current === DRAWS_PER_CHANGE - 1) {
+      const context = gl.getContext() as WebGL2RenderingContext;
+      void whenFinished(context).then(() => useGlobeStore.getState().setPlanetDrawn());
+    }
+  });
+
   // Compile every program during load rather than mid-interaction. A shader
   // that first appears when the user hovers freezes for 100-300ms.
   useEffect(() => {
-    if (clouds.length === 0) return;
-    gl.compile(scene, camera);
-  }, [clouds, graphVersion, surface, gl, scene, camera]);
+    if (isMade) void compiled(gl, scene, camera);
+  }, [isMade, clouds, graphVersion, gl, scene, camera]);
 
   // ---- click to select ------------------------------------------------------
   useEffect(() => {
@@ -300,11 +335,15 @@ export function Scene() {
   // rate falls even though nothing was added. Scaling the pixel ratio is the
   // cheapest lever (quadratic in fragments) and, unlike dropping a tier, it
   // costs a little sharpness rather than 155,000 repositories.
-  const dprCap = useMemo(() => TIER_BUDGET(tier).dprCap, [tier]);
-  const dprScale = useGlobeStore((s) => s.dprScale);
-  useEffect(() => {
-    gl.setPixelRatio(Math.min(window.devicePixelRatio, dprCap) * dprScale);
-  }, [gl, dprCap, dprScale]);
+  // The ratio itself is set on the canvas, in App. Two owners fought over it: a
+  // phone's address bar sliding away put it back to full, then this lowered it.
+  //
+  // A resized buffer starts blank. Drawing at once keeps that off the screen.
+  const size = useThree((s) => s.size);
+  const dpr = useThree((s) => s.viewport.dpr);
+  useLayoutEffect(() => {
+    gl.render(scene, camera);
+  }, [gl, scene, camera, size, dpr]);
 
   return (
     <>
@@ -325,23 +364,22 @@ export function Scene() {
           ponytail: no recovery path — quality never climbs back within a
           session. Add one only if a device is seen stuck at 0.55 after the
           load that caused it has passed. */}
-      <PerformanceMonitor
+      {settled && <PerformanceMonitor
         bounds={(refreshRate) => (refreshRate > 90 ? [55, 85] : [45, 58])}
         onDecline={() => {
           const s = useGlobeStore.getState();
           if (s.dprScale > 0.74) s.setDprScale(0.75);
           else if (s.dprScale > 0.56) s.setDprScale(0.55);
         }}
-      />
-
-      {/* STATIC — never changes */}
-      <Nebula />
-      <Starfield />
-      <Planet radius={GLOBE_RADIUS} surface={surface} />
-      {/* <Atmosphere radius={GLOBE_RADIUS} /> */}
+      />}
 
       {/* DRIVEN — the single owner of the camera */}
       <Rig radius={GLOBE_RADIUS} />
+
+      <group visible={isMade || isLate}>
+      {/* STATIC — never changes */}
+      <Sky />
+      <Planet radius={GLOBE_RADIUS} bands={complete ? bands : NO_BANDS} />
 
       {/* INTERACTIVE — one draw call per LOD band, one per arc pool */}
       {bands.map((band) => (
@@ -353,10 +391,14 @@ export function Scene() {
           onDispose={handleDispose}
         />
       ))}
-      <ArcLayer pool={ambientPool} radius={GLOBE_RADIUS} />
-      <ArcLayer pool={focusPool} radius={GLOBE_RADIUS} />
+      <ArcLayer pool={focusPool} />
 
-      <Benchmark />
+      <Marker kind="cursor" />
+      <Marker kind="selected" />
+      <Rubble />
+      </group>
+
+      {import.meta.env.DEV && <Benchmark />}
     </>
   );
 }

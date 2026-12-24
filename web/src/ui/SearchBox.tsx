@@ -1,18 +1,20 @@
 import { useState, useRef, useEffect } from 'react';
-import { API } from '../api';
+import { Search } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { useGlobeStore } from '../store/useGlobeStore';
 import { sceneIndex } from '../globe/Scene';
 import { globeCamera } from '../camera/Rig';
-import { findGlobalIdByName } from '../repo/names';
+import { allNames, identityOf, whenNamed } from '../repo/names';
+import { createSearchClient } from '../search/client';
+
+const MAX_RESULTS = 5;
+
+const searchRepos = createSearchClient(allNames);
 
 interface SearchResult {
-  id: number; // repoId
+  id: number; // global picking id
   name: string;
   org: string;
-  domain: number | null;
-  description: string | null;
-  score: number;
 }
 
 export function SearchBox() {
@@ -22,7 +24,7 @@ export function SearchBox() {
   const [approachable, setApproachable] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Debounce the query for the API
+  // Debounce, so half-typed words do not each fetch their index files
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedQuery(query);
@@ -57,41 +59,18 @@ export function SearchBox() {
 
   const { data: results, isLoading, isError, error } = useQuery({
     queryKey: ['search', debouncedQuery, approachable],
-    queryFn: async () => {
-      if (!debouncedQuery.trim()) return [];
-      // Name the actual failure. A bare "Search failed" hides the difference
-      // between a 500, a CORS rejection and an unreachable host — which are the
-      // three things that actually go wrong here, and they have different fixes.
-      const approachableParam = approachable ? '&approachable=true' : '';
-      const res = await fetch(
-        `${API}/search?q=${encodeURIComponent(debouncedQuery)}&limit=5${approachableParam}`,
-      ).catch(
-        (e) => {
-          throw new Error(`Cannot reach ${new URL(API).host} (${e?.message ?? 'network error'})`);
-        },
-      );
-      if (!res.ok) throw new Error(`${new URL(API).host} returned HTTP ${res.status}`);
-      const rawData = await res.json();
-      const mapped: SearchResult[] = rawData.map((item: any) => {
-        const repo = item.repo;
-        const parts = (repo.full_name || '').split('/');
-        const org = parts.length > 1 ? parts[0] : '';
-        const name = parts.length > 1 ? parts[1] : (repo.full_name || '');
-        const globalId = findGlobalIdByName(repo.full_name);
-        
-        return {
-          id: globalId >= 0 ? globalId : repo.id,
-          name,
-          org,
-          domain: repo.domain,
-          description: repo.description,
-          score: item.score
-        };
+    queryFn: async (): Promise<SearchResult[]> => {
+      // Without all the names, a search would miss projects and not say so.
+      await whenNamed();
+      const ids = await searchRepos(debouncedQuery, { limit: MAX_RESULTS, approachable });
+      return ids.map((id) => {
+        const { org, name } = identityOf(id);
+        if (!name) throw new Error('Some names did not load. Reload the page to try again.');
+        return { id, org, name };
       });
-      return mapped.slice(0, 6);
     },
     enabled: debouncedQuery.trim().length > 0,
-    // Default is 3 retries with backoff, which left a dead API showing
+    // Default is 3 retries with backoff, which left a failed load showing
     // "Searching…" for ~13 seconds before admitting anything was wrong. One
     // retry still absorbs a single dropped request without hiding an outage.
     retry: 1,
@@ -110,7 +89,9 @@ export function SearchBox() {
     }
   };
 
-  const open = isOpen && debouncedQuery.trim().length > 0;
+  const isSettled = useGlobeStore((s) => s.namesSettled);
+  const typed = debouncedQuery.trim().length > 0;
+  const open = isOpen && typed;
   const rows = results ?? [];
 
   // Arrow keys move the highlight, Enter commits it, Escape closes. Without
@@ -139,10 +120,12 @@ export function SearchBox() {
 
   return (
     <div className="search-box" ref={containerRef}>
+      <Search className="search-box__icon" size={18} strokeWidth={1.75} aria-hidden="true" />
       <input
         type="search"
         className="search-box__input"
-        placeholder="Search repos..."
+        placeholder={approachable ? 'Search beginner-friendly projects' : 'Search projects'}
+        aria-label="Search projects"
         value={query}
         role="combobox"
         aria-expanded={open}
@@ -157,37 +140,39 @@ export function SearchBox() {
         }}
         onFocus={() => setIsOpen(true)}
       />
-      <button
-        type="button"
-        className={`search-box__filter${approachable ? ' is-active' : ''}`}
-        aria-pressed={approachable}
-        title="Only show beginner-friendly, licensed, actively maintained repos"
-        onClick={() => setApproachable((v) => !v)}
-      >
-        Beginner friendly
-      </button>
 
-      {open && (
-        <div 
-          className="search-box__results"
+      {isOpen && (
+        <div
+          className="search-box__results card"
           onPointerDown={(e) => e.stopPropagation()}
         >
-          {isLoading && <div className="search-box__msg" role="status">Searching...</div>}
+          <label
+            className="control control--check"
+            title="Only show beginner-friendly, licensed, actively maintained projects"
+          >
+            <input type="checkbox" checked={approachable} onChange={(e) => setApproachable(e.target.checked)} />
+            Beginner friendly only
+          </label>
+          {!typed && <p className="search-box__msg muted">Type a name, or what a project does</p>}
+          {isLoading && (
+            <div className="search-box__msg" role="status">
+              {isSettled ? 'Searching…' : 'Loading the names of all projects…'}
+            </div>
+          )}
           {/* A failed request is not an empty result. This used to render "No
               results found" whether the API returned zero rows or the fetch was
               blocked by CORS, refused, or 500'd — which makes a broken
               deployment indistinguishable from an unlucky query, for the user
               and for anyone debugging it. */}
-          {!isLoading && isError && (
-            <div className="search-box__msg search-box__msg--error" role="alert">
-              Search is unavailable.
-              <span className="muted"> {(error as Error)?.message || 'Request failed'}</span>
+          {typed && !isLoading && isError && (
+            <div className="search-box__msg is-bad" role="alert">
+              Search is unavailable. {(error as Error)?.message || 'Request failed'}
             </div>
           )}
-          {!isLoading && !isError && rows.length === 0 && (
-            <div className="search-box__msg" role="status">No results found</div>
+          {typed && !isLoading && !isError && rows.length === 0 && (
+            <div className="search-box__msg" role="status">No projects match</div>
           )}
-          {!isLoading && !isError && rows.length > 0 && (
+          {typed && !isLoading && !isError && rows.length > 0 && (
             <ul className="search-box__list" id="search-results" role="listbox">
               {rows.map((r, i) => (
                 <li key={r.id} role="presentation">
@@ -203,7 +188,8 @@ export function SearchBox() {
                     }}
                     onClick={() => onSelect(r)}
                   >
-                    <span className="repo-name">{r.org ? `${r.org}/${r.name}` : r.name}</span>
+                    {r.org && <span className="muted">{r.org}/</span>}
+                    {r.name}
                   </button>
                 </li>
               ))}

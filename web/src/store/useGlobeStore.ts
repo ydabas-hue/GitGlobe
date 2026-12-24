@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 
+import { hasSeen } from '../loading/seen';
+
 export type Tier = 'low' | 'mid' | 'high';
 
 export interface BenchResult {
@@ -34,16 +36,43 @@ export interface ScreenAnchor {
 
 interface GlobeState {
   // --- data ---
-  loadedBands: number[];
   totalPoints: number;
+  /** The map has all it needs to open. The rest follows: smaller dots, names, lines and scores. */
+  canOpen: boolean;
+  /** Every name that will come is here, whether they all arrived or not. */
+  namesSettled: boolean;
+  /** Goes up when names or scores arrive after the map has opened. */
+  arrivals: number;
   graphReady: boolean;
-  ambientArcCount: number;
-  focusArcCount: number;
+  /** The lines did not load, so nothing may claim that a project has none. */
+  graphFailed: boolean;
   loadError: string | null;
+  /** 0-1, by bytes. Drives the loading screen. */
+  loadProgress: number;
+  /** Goes up by one for each "Try again", and starts the load over. */
+  loadAttempt: number;
+  /** The map can open, so the planet is made. */
+  planetWanted: boolean;
+  /** The map is there and calm, and takes over from the picture of it. */
+  revealed: boolean;
+  /** The graphics chip has finished the planet, and not only been told to make it. */
+  planetDrawn: boolean;
+  /** The picture is gone, so heavy work may go on. */
+  settled: boolean;
+  /**
+   * `word`: GLOBE lights up. `show`: it bursts, and the planet comes forward, all in pictures.
+   * `still`: the picture of the planet stands, and the map can be made under it. Someone who
+   * comes back starts there.
+   */
+  stage: 'word' | 'show' | 'still';
+  /** "Open the map" was pressed. It opens as soon as it is there. */
+  wantsMap: boolean;
 
   // --- interaction ---
   hoveredId: number;
   selectedId: number;
+  /** The topic last gone to, as its cluster, until a project opens or a region is chosen. -1 for none. */
+  topic: number;
   cameraBusy: boolean;
   anchor: ScreenAnchor;
 
@@ -56,10 +85,8 @@ interface GlobeState {
    * should move under load, not the node count.
    */
   dprScale: number;
-  sizeScale: number;
   autoRotate: boolean;
   reducedMotion: boolean;
-  showAmbientArcs: boolean;
   showGrid: boolean;
   /** -1 = every domain. Anything else dims the rest to near-invisible. */
   activeDomain: number;
@@ -73,20 +100,31 @@ interface GlobeState {
   benchRunning: boolean;
   benchResults: BenchResult[];
 
-  setLoaded: (bands: number[], totalPoints: number) => void;
-  setGraphReady: (ready: boolean, ambientArcs: number) => void;
-  setFocusArcCount: (count: number) => void;
+  setLoaded: (points: number) => void;
+  setCanOpen: () => void;
+  setNamesSettled: () => void;
+  addArrival: () => void;
+  setGraphReady: (ready: boolean) => void;
+  setGraphFailed: () => void;
   setLoadError: (message: string | null) => void;
+  setLoadProgress: (share: number) => void;
+  retryLoad: () => void;
+  setStage: (stage: GlobeState['stage']) => void;
+  setWantsMap: () => void;
+  setPlanetWanted: (on: boolean) => void;
+  setRevealed: (on: boolean) => void;
+  setPlanetDrawn: () => void;
+  setSettled: () => void;
+  setSlow: () => void;
   setHovered: (id: number) => void;
   setSelected: (id: number) => void;
+  setTopic: (cluster: number) => void;
   setCameraBusy: (busy: boolean) => void;
   setAnchor: (anchor: ScreenAnchor) => void;
   setTier: (tier: Tier) => void;
   setDprScale: (dprScale: number) => void;
-  setSizeScale: (scale: number) => void;
   setAutoRotate: (on: boolean) => void;
   setReducedMotion: (on: boolean) => void;
-  setShowAmbientArcs: (on: boolean) => void;
   setShowGrid: (on: boolean) => void;
   setActiveDomain: (domain: number) => void;
   setEntered: (entered: boolean) => void;
@@ -96,25 +134,35 @@ interface GlobeState {
   pushBenchResult: (result: BenchResult) => void;
 }
 
+
 export const useGlobeStore = create<GlobeState>((set) => ({
-  loadedBands: [],
   totalPoints: 0,
+  canOpen: false,
+  namesSettled: false,
+  arrivals: 0,
   graphReady: false,
-  ambientArcCount: 0,
-  focusArcCount: 0,
+  graphFailed: false,
   loadError: null,
+  loadProgress: 0,
+  loadAttempt: 0,
+  planetWanted: false,
+  revealed: false,
+  planetDrawn: false,
+  settled: false,
+  stage: hasSeen() ? 'still' : 'word',
+  wantsMap: false,
 
   hoveredId: -1,
   selectedId: -1,
+  topic: -1,
   cameraBusy: false,
   anchor: { x: 0, y: 0, visible: false },
 
   tier: 'high',
   dprScale: 1,
-  sizeScale: 18,
   autoRotate: true,
-  reducedMotion: false,
-  showAmbientArcs: true,
+  // Known from the start: the loading screen moves before the scene is there to ask.
+  reducedMotion: typeof window !== 'undefined' && (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false),
   showGrid: true,
   activeDomain: -1,
   entered: false,
@@ -124,15 +172,47 @@ export const useGlobeStore = create<GlobeState>((set) => ({
   benchRunning: false,
   benchResults: [],
 
-  setLoaded: (loadedBands, totalPoints) => set({ loadedBands, totalPoints }),
-  setGraphReady: (graphReady, ambientArcCount) => set({ graphReady, ambientArcCount }),
-  setFocusArcCount: (focusArcCount) =>
-    set((s) => (s.focusArcCount === focusArcCount ? s : { focusArcCount })),
+  setLoaded: (totalPoints) => set({ totalPoints }),
+  setCanOpen: () => set({ canOpen: true }),
+  setNamesSettled: () => set({ namesSettled: true }),
+  addArrival: () => set((s) => ({ arrivals: s.arrivals + 1 })),
+  setGraphReady: (graphReady) => set({ graphReady }),
+  setGraphFailed: () => set({ graphFailed: true }),
   setLoadError: (loadError) => set({ loadError }),
+  // Whole percents only: chunks arrive far faster than anyone can read.
+  setLoadProgress: (share) =>
+    set((s) => {
+      const loadProgress = Math.round(share * 100) / 100;
+      return s.loadProgress === loadProgress ? s : { loadProgress };
+    }),
+  // Counts left over from the failed load would make the new one look finished.
+  retryLoad: () =>
+    set((s) => ({
+      loadError: null,
+      loadProgress: 0,
+      loadAttempt: s.loadAttempt + 1,
+      totalPoints: 0,
+      canOpen: false,
+      planetWanted: false,
+      revealed: false,
+      planetDrawn: false,
+      settled: false,
+      wantsMap: false,
+    })),
+  setStage: (stage) => set({ stage }),
+  setWantsMap: () => set({ wantsMap: true }),
+  setPlanetWanted: (planetWanted) => set({ planetWanted }),
+  setRevealed: (revealed) => set({ revealed }),
+  setPlanetDrawn: () => set({ planetDrawn: true }),
+  setSettled: () => set({ settled: true }),
+  // The frame rate would bring it down to this anyway, after some seconds of stutter.
+  setSlow: () => set((s) => ({ dprScale: Math.min(s.dprScale, 0.75) })),
   // Guarded so a 30Hz pick loop doesn't publish an identical value and wake
   // every subscriber for nothing.
   setHovered: (id) => set((s) => (s.hoveredId === id ? s : { hoveredId: id })),
-  setSelected: (selectedId) => set({ selectedId }),
+  // One update for both, or the address would pass through a place that nobody opened.
+  setSelected: (selectedId) => set(selectedId >= 0 ? { selectedId, topic: -1 } : { selectedId }),
+  setTopic: (topic) => set({ topic, selectedId: -1 }),
   setCameraBusy: (cameraBusy) => set({ cameraBusy }),
   setAnchor: (anchor) =>
     set((s) =>
@@ -147,10 +227,8 @@ export const useGlobeStore = create<GlobeState>((set) => ({
   // every subscriber and re-run the pixel-ratio effect for nothing.
   setDprScale: (dprScale) =>
     set((s) => (Math.abs(s.dprScale - dprScale) < 0.01 ? s : { dprScale })),
-  setSizeScale: (sizeScale) => set({ sizeScale }),
   setAutoRotate: (autoRotate) => set({ autoRotate }),
   setReducedMotion: (reducedMotion) => set({ reducedMotion }),
-  setShowAmbientArcs: (showAmbientArcs) => set({ showAmbientArcs }),
   setShowGrid: (showGrid) => set({ showGrid }),
   setActiveDomain: (activeDomain) => set({ activeDomain }),
   setEntered: (entered) => set({ entered }),

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
-import { clearNames, hasRealNames, registerNames, repoIdentity } from './names';
+import { clearNames, expectNames, hasRealNames, identityOf, labelOf, namesSettled, registerNames, repoIdentity, whenNamed } from './names';
 
 describe('repository names', () => {
   beforeEach(clearNames);
@@ -23,6 +23,12 @@ describe('repository names', () => {
       expect(hasRealNames()).toBe(true);
       expect(repoIdentity(1, 0).fullName).toBe('pytorch/pytorch');
       expect(repoIdentity(3, 0).fullName).toBe('torvalds/linux');
+    });
+
+    it('looks a node up by ordinal, not by repoId', () => {
+      registerNames(0, ['a/first', 'b/second']);
+      expect(identityOf(0).fullName).toBe('a/first');
+      expect(identityOf(1)).toMatchObject({ org: 'b', name: 'second' });
     });
 
     it('splits org and name', () => {
@@ -55,6 +61,31 @@ describe('repository names', () => {
     it('handles a name with no slash without inventing an org', () => {
       registerNames(0, ['justaname']);
       expect(repoIdentity(1, 0)).toMatchObject({ org: '', fullName: 'justaname' });
+    });
+  });
+
+  describe('while real names are on their way', () => {
+    it('makes none up, and says what has become of the name', () => {
+      repoIdentity(2, 0); // cached as a made-up one before the world was known
+      expectNames();
+      registerNames(0, ['a/one']);
+      expect(repoIdentity(1, 0).fullName).toBe('a/one');
+      expect(repoIdentity(2, 0)).toEqual({ name: '', org: '', fullName: '' });
+      expect(labelOf('', false)).toBe('Loading the name…');
+      expect(labelOf('', true)).toBe('Name not loaded');
+      expect(labelOf('one', false)).toBe('one');
+    });
+
+    it('lets a search wait until they are here, and not at all where there are none', async () => {
+      await whenNamed();
+      expectNames();
+      let isDone = false;
+      const waiting = whenNamed().then(() => (isDone = true));
+      await Promise.resolve();
+      expect(isDone).toBe(false);
+      namesSettled();
+      await waiting;
+      expect(isDone).toBe(true);
     });
   });
 });

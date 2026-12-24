@@ -1,311 +1,188 @@
 import { useEffect, useState } from 'react';
-import * as THREE from 'three';
+
+import { globeCamera } from '../camera/Rig';
+import { Menu as MenuIcon } from 'lucide-react';
 
 import { useGlobeStore } from '../store/useGlobeStore';
-import { globeCamera } from '../camera/Rig';
+import { goToRegion } from '../camera/goTo';
 import { sceneIndex } from '../globe/Scene';
-import { DOMAIN_PALETTE } from '../globe/shaders';
+import { DOMAIN_PALETTE } from '../globe/palette';
+import { SpeedTest } from '../bench/SpeedTest';
+import { followAddress } from '../share/followAddress';
+import { nameLayer } from '../globe/useMapNames';
 import { Reticle } from './Reticle';
-import { Intro } from './Intro';
 import { RepoDetailPanel } from './RepoDetailPanel';
 import { SearchBox } from './SearchBox';
+import { Stats } from './Stats';
 import { Tutorial } from './Tutorial';
-import { group } from './num';
-import { AnimatePresence } from 'framer-motion';
 
-function rgb(i: number) {
-  const c = DOMAIN_PALETTE[i % DOMAIN_PALETTE.length];
-  return `rgb(${Math.round(c[0] * 255)}, ${Math.round(c[1] * 255)}, ${Math.round(c[2] * 255)})`;
-}
+const MENU_ID = 'menu';
+const closeMenu = () => document.getElementById(MENU_ID)?.hidePopover();
 
-function useFps() {
-  const [fps, setFps] = useState(0);
-  useEffect(() => {
-    let frames = 0;
-    let last = performance.now();
-    let raf = 0;
-    const tick = () => {
-      frames++;
-      const now = performance.now();
-      if (now - last >= 500) {
-        setFps((frames / (now - last)) * 1000);
-        frames = 0;
-        last = now;
-      }
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, []);
-  return fps;
+function showRegion(index: number) {
+  closeMenu();
+  goToRegion(index);
 }
 
 /**
- * Chrome is deliberately thin.
- *
- * The previous HUD put two dense panels over the scene, which is why it read as
- * a debug tool. Populous keeps almost nothing on screen: a wordmark, a row of
- * category tabs, and the work itself. Everything diagnostic now lives behind a
- * toggle, because it is for us, not for whoever we show this to.
+ * The globe has the screen. Over it sit a search field and one menu button, and
+ * everything else is a step behind those two.
  */
 export function Hud() {
   const entered = useGlobeStore((s) => s.entered);
-  const activeDomain = useGlobeStore((s) => s.activeDomain);
   const showTelemetry = useGlobeStore((s) => s.showTelemetry);
+  const { manifest } = sceneIndex;
 
-  const domains = sceneIndex.manifest?.domains ?? [];
-
-  const flyToDomain = (index: number) => {
-    const store = useGlobeStore.getState();
-    if (index === store.activeDomain) {
-      store.setActiveDomain(-1);
-      void globeCamera.reset();
-      return;
-    }
-    store.setActiveDomain(index);
-    const clusters = (sceneIndex.manifest?.clusters ?? []).filter((c) => c.domain === index);
-    if (clusters.length === 0) return;
-    const dirs = clusters.map((c) => {
-      const st = Math.sin(c.theta);
-      return new THREE.Vector3(st * Math.cos(c.phi), Math.cos(c.theta), st * Math.sin(c.phi));
-    });
-    void globeCamera.flyToDirections(dirs, { padding: 0.12 });
-  };
+  useEffect(followAddress, []);
+  useFirstScreen();
 
   return (
     // `main` rather than `div`: with the canvas hidden from assistive tech, this
     // subtree is the only content a screen reader has, so it needs to be the
     // page's main landmark rather than an anonymous container.
     <main className="hud">
-      <Intro />
-      {entered && <Reticle />}
-
-      <header className={`topbar${entered ? '' : ' topbar--hidden'}`}>
-        <button
-          className="wordmark"
-          onClick={() => {
-            useGlobeStore.getState().setActiveDomain(-1);
-            useGlobeStore.getState().setSelected(-1);
-            void globeCamera.reset();
-          }}
-        >
-          GitGlobe
-        </button>
-
-        <nav className="tabs">
-          <button
-            className={activeDomain === -1 ? 'is-active' : undefined}
-            onClick={() => {
-              useGlobeStore.getState().setActiveDomain(-1);
-              void globeCamera.reset();
-            }}
-          >
-            All
-          </button>
-          {domains.map((d, i) => (
-            <button
-              key={d}
-              className={activeDomain === i ? 'is-active' : undefined}
-              onClick={() => flyToDomain(i)}
-              style={activeDomain === i ? { color: rgb(i), borderBottomColor: rgb(i) } : undefined}
-            >
-              {d}
+      {entered && (
+        <>
+          <MapNames />
+          <Reticle />
+          <header className="topbar">
+            <button className="wordmark" onClick={() => showRegion(-1)}>
+              GitGlobe
             </button>
-          ))}
-        </nav>
-
-        <SearchBox />
-
-        <button
-          className="topbar__help"
-          onClick={() => useGlobeStore.getState().setTutorialOpen(true)}
-          aria-label="How GitGlobe works"
-          title="How GitGlobe works"
-        >
-          ?
-        </button>
-
-        <button
-          className="topbar__toggle"
-          onClick={() => useGlobeStore.getState().setShowTelemetry(!showTelemetry)}
-          aria-pressed={showTelemetry}
-        >
-          {showTelemetry ? '↳ hide stats' : '↳ stats'}
-        </button>
-      </header>
-
-      <AnimatePresence mode="wait">
-        {entered && showTelemetry && <Telemetry key="telemetry" />}
-      </AnimatePresence>
-
-      <AnimatePresence>
-        {entered && <RepoDetailPanel />}
-      </AnimatePresence>
-
-      {entered && <Tutorial />}
-      {entered && <CursorReadout />}
+            <SearchBox />
+            <button className="btn btn--float" popoverTarget={MENU_ID} aria-label="Menu">
+              <MenuIcon size={20} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </header>
+          <Menu />
+          {showTelemetry && (
+            <Stats
+              projects={manifest?.total ?? 0}
+              links={manifest?.graph?.directedEdges ?? 0}
+              regions={manifest?.domains.length ?? 0}
+            >
+              {import.meta.env.DEV && <SpeedTest />}
+            </Stats>
+          )}
+          <RepoDetailPanel />
+          <Tutorial />
+          <Hint />
+        </>
+      )}
     </main>
   );
 }
 
-function CursorReadout() {
-  const selectedId = useGlobeStore((s) => s.selectedId);
-  const hoveredId = useGlobeStore((s) => s.hoveredId);
+/** What the map does while the first screen lies over it: `FirstScreen.tsx`. */
+function useFirstScreen() {
+  const entered = useGlobeStore((s) => s.entered);
+  // Not before the picture is gone, or a still planet would lie over the one that moves.
+  const opens = useGlobeStore((s) => s.wantsMap && s.settled);
 
-  if (selectedId !== -1) return null;
+  // Hold the globe far out until the user commits.
+  useEffect(() => {
+    if (entered) return;
+    useGlobeStore.getState().setAutoRotate(true);
+    void globeCamera.establish();
+  }, [entered]);
 
-  // Two hints, one per input model, switched in CSS on `(hover: none)`. A phone
-  // has no scroll wheel and no hover, so the desktop copy was instructing touch
-  // users to do two things their device cannot do.
+  useEffect(() => {
+    const { entered: isIn, reducedMotion, setEntered } = useGlobeStore.getState();
+    if (!opens || isIn) return;
+    setEntered(true);
+    globeCamera.open(reducedMotion);
+  }, [opens]);
+}
+
+/** Holds the names on the ground. `globe/useMapNames.ts` writes them. */
+function MapNames() {
   return (
-    <div className="readout">
-      {hoveredId >= 0 ? (
-        <span className="muted">↳ click to pin this node and hold its connections</span>
-      ) : (
-        <>
-          <span className="muted readout__pointer">↳ drag to orbit · scroll to zoom · hover a node</span>
-          <span className="muted readout__touch">↳ drag to orbit · pinch to zoom · tap a node</span>
-        </>
-      )}
+    <div
+      className="map-names"
+      aria-hidden="true"
+      ref={(el) => {
+        nameLayer.el = el;
+      }}
+    />
+  );
+}
+
+function Menu() {
+  const activeDomain = useGlobeStore((s) => s.activeDomain);
+  const showTelemetry = useGlobeStore((s) => s.showTelemetry);
+  const domains = sceneIndex.manifest?.domains ?? [];
+
+  return (
+    <div id={MENU_ID} popover="auto" className="menu card" role="dialog" aria-label="Menu">
+      <h2>Regions</h2>
+      <nav className="regions" aria-label="Regions">
+        <button aria-pressed={activeDomain === -1} onClick={() => showRegion(-1)}>
+          <span className="swatch swatch--all" />
+          All regions
+        </button>
+        {domains.map((d, i) => (
+          <button key={d} aria-pressed={activeDomain === i} onClick={() => showRegion(i)}>
+            <span className="swatch" style={{ background: DOMAIN_PALETTE[i] }} />
+            {d}
+          </button>
+        ))}
+      </nav>
+      <div className="menu__more">
+        <button
+          className="btn"
+          onClick={() => {
+            closeMenu();
+            useGlobeStore.getState().setTutorialOpen(true);
+          }}
+        >
+          Help
+        </button>
+        <button
+          className="btn"
+          aria-pressed={showTelemetry}
+          onClick={() => {
+            closeMenu();
+            useGlobeStore.getState().setSelected(-1);
+            useGlobeStore.getState().setShowTelemetry(!showTelemetry);
+          }}
+        >
+          Stats
+        </button>
+        <a className="btn" href="/topics/">
+          All topics
+        </a>
+        <a className="btn" href="/about/">
+          About
+        </a>
+      </div>
     </div>
   );
 }
 
-const SHOW_BENCHMARK = true;
+/** One line on how to move, gone for good at the first touch of the globe. */
+function Hint() {
+  const [done, setDone] = useState(false);
+  const covered = useGlobeStore((s) => s.selectedId !== -1 || s.tutorialOpen || s.showTelemetry);
 
-import { useShallow } from 'zustand/react/shallow';
-import { motion } from 'framer-motion';
+  useEffect(() => {
+    if (done) return;
+    const onUse = (e: Event) => {
+      if (e.target instanceof HTMLCanvasElement) setDone(true);
+    };
+    window.addEventListener('pointerdown', onUse);
+    window.addEventListener('wheel', onUse, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onUse);
+      window.removeEventListener('wheel', onUse);
+    };
+  }, [done]);
 
-function Telemetry() {
-  const fps = useFps();
-  const {
-    totalPoints,
-    loadedBands,
-    graphReady,
-    ambientArcCount,
-    focusArcCount,
-    tier,
-    sizeScale,
-    autoRotate,
-    showAmbientArcs,
-    benchRunning,
-    benchResults,
-  } = useGlobeStore(
-    useShallow((s) => ({
-      totalPoints: s.totalPoints,
-      loadedBands: s.loadedBands,
-      graphReady: s.graphReady,
-      ambientArcCount: s.ambientArcCount,
-      focusArcCount: s.focusArcCount,
-      tier: s.tier,
-      sizeScale: s.sizeScale,
-      autoRotate: s.autoRotate,
-      showAmbientArcs: s.showAmbientArcs,
-      benchRunning: s.benchRunning,
-      benchResults: s.benchResults,
-    }))
-  );
-
-  const graphMeta = sceneIndex.manifest?.graph;
-  const latest = benchResults[0];
-
+  if (done || covered) return null;
+  // Two hints, one per input model, switched in CSS on `(hover: none)`.
   return (
-    <motion.section 
-      className="telemetry"
-      initial={{ opacity: 0, x: -20, filter: 'blur(4px)' }}
-      animate={{ opacity: 1, x: 0, filter: 'blur(0px)', transition: { type: 'spring' as const, damping: 20, stiffness: 100 } }}
-      exit={{ opacity: 0, x: -10, filter: 'blur(2px)', transition: { duration: 0.2 } }}
-    >
-      <span className="telemetry__bracket telemetry__bracket--tl" />
-      <span className="telemetry__bracket telemetry__bracket--br" />
-
-      <dl className="stats">
-        <dt>nodes</dt>
-        <dd>{group(totalPoints)}</dd>
-        <dt>bands</dt>
-        <dd>{loadedBands.join(' ') || '—'}</dd>
-        <dt>edges</dt>
-        <dd>{graphMeta ? group(graphMeta.directedEdges) : '—'}</dd>
-        <dt>backbone</dt>
-        <dd>{graphReady ? group(ambientArcCount) : '—'}</dd>
-        <dt>focus arcs</dt>
-        <dd className={focusArcCount > 0 ? 'live' : undefined}>{focusArcCount || '—'}</dd>
-        <dt>tier</dt>
-        <dd>{tier}</dd>
-        <dt>fps</dt>
-        <dd className={fps > 0 && fps < 55 ? 'warn' : 'live'}>{fps.toFixed(0)}</dd>
-      </dl>
-
-      {graphMeta && (
-        <p className="note">
-          pagerank d=0.85 · {graphMeta.pagerank.iterations} iter ·{' '}
-          {graphMeta.pagerank.converged ? 'converged' : 'CAPPED'}
-          <br />
-          degree med {graphMeta.degree.p50} · p99 {graphMeta.degree.p99} · max{' '}
-          {group(graphMeta.degree.max)}
-        </p>
-      )}
-
-      <label className="control">
-        <span>
-          node size <em>{sizeScale}</em>
-        </span>
-        <input
-          type="range"
-          min={8}
-          max={120}
-          step={2}
-          value={sizeScale}
-          onChange={(e) => useGlobeStore.getState().setSizeScale(Number(e.target.value))}
-        />
-      </label>
-
-      <label className="control control--check">
-        <input
-          type="checkbox"
-          checked={showAmbientArcs}
-          onChange={(e) => useGlobeStore.getState().setShowAmbientArcs(e.target.checked)}
-        />
-        <span>backbone web</span>
-      </label>
-
-      <label className="control control--check">
-        <input
-          type="checkbox"
-          checked={autoRotate}
-          onChange={(e) => useGlobeStore.getState().setAutoRotate(e.target.checked)}
-        />
-        <span>auto-rotate</span>
-      </label>
-
-      {SHOW_BENCHMARK && (
-        <>
-          <button
-            className="bench"
-            disabled={benchRunning || totalPoints === 0}
-            onClick={() => useGlobeStore.getState().setBenchRunning(true)}
-          >
-            {benchRunning ? '◈ measuring — 12s' : '◈ run benchmark'}
-          </button>
-
-          {latest && (
-            <div className={`bench-result ${latest.passed ? 'pass' : 'fail'}`}>
-              <strong>{latest.passed ? 'PASS' : 'FAIL'}</strong>
-              <span>
-                {latest.dropped}/{latest.sampled} frames dropped ({(latest.dropRatio * 100).toFixed(2)}%)
-              </span>
-              <span>
-                {latest.refreshHz.toFixed(0)}Hz display · worst {latest.worst.toFixed(0)}ms
-              </span>
-              <span className="headroom">
-                {latest.headroom}× headroom · {latest.drawCalls} calls ·{' '}
-                {(latest.triangles / 1000).toFixed(0)}k tris
-              </span>
-              <span className="muted">gate: &lt;1% dropped, no frame ≥ 100ms</span>
-            </div>
-          )}
-        </>
-      )}
-    </motion.section>
+    <p className="hint">
+      <span className="hint__pointer">Drag to turn, scroll to zoom</span>
+      <span className="hint__touch">Drag to turn, pinch to zoom</span>
+    </p>
   );
 }

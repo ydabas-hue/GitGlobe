@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -53,6 +54,11 @@ _README_ALIASES = {alias: f"HEAD:{path}" for alias, path in INLINE_CANDIDATES.it
 # 502, which is slower than any page size would have been.
 DEFAULT_PAGE_SIZE = max(1, min(100, int(os.getenv("GITHUB_PAGE_SIZE", "50"))))
 MIN_PAGE_SIZE = 5
+
+# Seconds between two lookups of 50 repositories. GitHub answers about 30 of these a
+# minute and refuses the rest of that minute with a 403. Sent evenly they take as long,
+# and hardly one is refused. More workers or a shorter pause only bring more refusals.
+LOOKUP_PACE_SECONDS = 2.2
 
 
 def build_search_query(page_size: int) -> str:
@@ -109,6 +115,59 @@ def build_backfill_query(items: list[tuple[str, str, str]]) -> str:
             f' object(expression: "HEAD:{escaped}") {{ ... on Blob {{ text }} }} }}'
         )
     return "query {\n  rateLimit { cost remaining resetAt }\n  " + "\n  ".join(fields) + "\n}"
+
+
+#: Anything that is not a plain `owner/repo` is refused rather than escaped.
+_REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _query_by_name(names: list[str]) -> str:
+    """One alias per repository, `r0` onwards. The caller adds the fragment `Meta`."""
+    fields = []
+    for i, name in enumerate(names):
+        if not _REPO_NAME.fullmatch(name):
+            raise ValueError(f"not a repository name: {name!r}")
+        owner, repo = name.split("/")
+        fields.append(f'r{i}: repository(owner: "{owner}", name: "{repo}") {{ ...Meta }}')
+    return "query {\n  rateLimit { cost remaining resetAt }\n  " + "\n  ".join(fields) + "\n}\n"
+
+
+def build_readme_query(names: list[str]) -> str:
+    """What `select_readme` needs for a batch of repositories."""
+    readmes = " ".join(
+        f'{alias}: object(expression: "{path}") {{ ... on Blob {{ text }} }}'
+        for alias, path in _README_ALIASES.items()
+    )
+    return (
+        _query_by_name(names) + "fragment Meta on Repository {\n"
+        '  isPrivate root_tree: object(expression: "HEAD:") { ... on Tree { entries { name type mode } } }\n'
+        f"  {readmes}\n}}"
+    )
+
+
+def build_lookup_query(names: list[str]) -> str:
+    """Metadata for a batch of repositories by name, one alias each."""
+    return (
+        _query_by_name(names) +
+        "fragment Meta on Repository {\n"
+        "  description stargazerCount pushedAt isArchived isPrivate\n"
+        "  primaryLanguage { name } licenseInfo { spdxId }\n"
+        "  repositoryTopics(first: 20) { nodes { topic { name } } }\n"
+        "}"
+    )
+
+
+def _not_found_aliases(errors: Iterable[Any]) -> set[str]:
+    """The aliases of a lookup query that GitHub says do not exist.
+
+    A longer path is about a field inside a repository, not the repository.
+    """
+    paths = [e.get("path") for e in errors if isinstance(e, dict) and e.get("type") == "NOT_FOUND"]
+    return {
+        path[0]
+        for path in paths
+        if isinstance(path, list) and len(path) == 1 and isinstance(path[0], str)
+    }
 
 
 @dataclass
@@ -170,6 +229,21 @@ class TokenPool:
         return soonest
 
 
+class Pace:
+    """Lets one request start every `seconds`, however many workers ask."""
+
+    def __init__(self, seconds: float) -> None:
+        self._seconds = seconds
+        self._next = 0.0
+
+    async def turn(self) -> None:
+        now = time.monotonic()
+        start = max(now, self._next)
+        self._next = start + self._seconds
+        if start > now:
+            await asyncio.sleep(start - now)
+
+
 def _parse_ts(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -228,7 +302,15 @@ class GitHubIngest:
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
 
-    async def _post(self, query: str, variables: dict[str, Any], *, attempt: int = 0) -> dict[str, Any]:
+    async def _post(
+        self,
+        query: str,
+        variables: dict[str, Any],
+        *,
+        attempt: int = 0,
+        errors: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """The `data` of one query. Errors GitHub sent beside it are added to `errors`."""
         token = await self.pool.acquire()
         try:
             response = await self._client.post(
@@ -240,7 +322,7 @@ class GitHubIngest:
             if attempt >= 6:
                 raise
             await self._backoff(attempt, reason=str(exc))
-            return await self._post(query, variables, attempt=attempt + 1)
+            return await self._post(query, variables, attempt=attempt + 1, errors=errors)
 
         # Secondary rate limit. The server tells us how long to wait; ignoring
         # Retry-After is how an integration gets blocked outright.
@@ -251,7 +333,7 @@ class GitHubIngest:
             if attempt >= 6:
                 response.raise_for_status()
             await asyncio.sleep(max(retry_after, 1.0))
-            return await self._post(query, variables, attempt=attempt + 1)
+            return await self._post(query, variables, attempt=attempt + 1, errors=errors)
 
         if response.status_code >= 500:
             # Shrink the page before retrying. The query is the problem, so
@@ -263,7 +345,7 @@ class GitHubIngest:
             if attempt >= 6:
                 response.raise_for_status()
             await self._backoff(attempt, reason=f"HTTP {response.status_code}")
-            return await self._post(query, variables, attempt=attempt + 1)
+            return await self._post(query, variables, attempt=attempt + 1, errors=errors)
 
         response.raise_for_status()
 
@@ -273,7 +355,7 @@ class GitHubIngest:
             if attempt >= 6:
                 raise
             await self._backoff(attempt, reason=f"JSON Decode Error: {exc}")
-            return await self._post(query, variables, attempt=attempt + 1)
+            return await self._post(query, variables, attempt=attempt + 1, errors=errors)
 
         # Recover the page size gradually. Jumping straight back to the full
         # size after one success just re-triggers the failure.
@@ -297,6 +379,8 @@ class GitHubIngest:
             if payload.get("data") is None:
                 raise RuntimeError(f"GraphQL error: {messages}")
             log.debug("Partial GraphQL errors: %s", messages[:3])
+            if errors is not None:
+                errors.extend(payload["errors"])
 
         return payload["data"]
 
@@ -355,6 +439,57 @@ class GitHubIngest:
             if not search["pageInfo"]["hasNextPage"] or not batch:
                 return
 
+
+    async def fetch_by_name(
+        self,
+        names: list[str],
+        *,
+        batch: int = 50,
+        concurrency: int = 5,
+        pace: float = LOOKUP_PACE_SECONDS,
+    ) -> dict[str, dict[str, Any] | None]:
+        """Current metadata for known repositories, in one of three outcomes.
+
+        * A node: GitHub answered.
+        * None: GitHub reported NOT_FOUND, so our token can see no such repository.
+        * No key at all: no answer. GitHub also sends null for a node that timed
+          out or is blocked, so such a null is asked once more and then left out.
+
+        A batch that fails outright raises: reporting its repositories as
+        deleted would be a lie.
+        """
+        found: dict[str, dict[str, Any] | None] = {}
+        gate = asyncio.Semaphore(concurrency)
+        steady = Pace(pace)
+
+        async def look_up(chunk: list[str]) -> dict[str, dict[str, Any] | None]:
+            errors: list[Any] = []
+            async with gate:
+                await steady.turn()
+                data = await self._post(build_lookup_query(chunk), {}, errors=errors)
+            gone = _not_found_aliases(errors)
+            aliases = {name: f"r{i}" for i, name in enumerate(chunk)}
+            return {
+                name: data.get(alias)
+                for name, alias in aliases.items()
+                if data.get(alias) is not None or alias in gone
+            }
+
+        for _pass in range(2):
+            pending = [name for name in names if name not in found]
+            chunks = [pending[i : i + batch] for i in range(0, len(pending), batch)]
+            for answers in await asyncio.gather(*(look_up(chunk) for chunk in chunks)):
+                found.update(answers)
+        return found
+
+    async def fetch_readmes_by_name(self, names: list[str]) -> dict[str, str]:
+        """The raw README of each public repository that has one. One batch, two queries at most."""
+        data = await self._post(build_readme_query(names), {})
+        nodes = {name: data.get(f"r{i}") for i, name in enumerate(names)}
+        choices = {n: select_readme(node) for n, node in nodes.items() if node and not node["isPrivate"]}
+        elsewhere = [(name, choice.path) for name, choice in choices.items() if choice.needs_backfill]
+        texts = {name: choice.text for name, choice in choices.items() if choice.text}
+        return {**texts, **(await self.fetch_readmes(elsewhere) if elsewhere else {})}
 
     async def fetch_readmes(self, items: list[tuple[str, str]], *, batch: int = 25) -> dict[str, str]:
         """Fetch specific README paths. `items` is [(full_name, path), ...].
